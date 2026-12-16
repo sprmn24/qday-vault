@@ -1,4 +1,4 @@
-// Generates the ML-DSA-44 test fixtures used by test/NobleInterop.t.sol.
+// Generates the ML-DSA-44 test fixtures used by the Foundry tests.
 //
 // The keys here come from fixed, public seeds. They exist only to prove that
 // signatures produced by @noble/post-quantum are accepted by the on-chain
@@ -38,9 +38,10 @@ if (!ml_dsa44.verify(sigA, message, keyA.publicKey)) throw new Error('sigA does 
 if (ml_dsa44.verify(sigA, otherMessage, keyA.publicKey)) throw new Error('sigA verifies a different message');
 if (ml_dsa44.verify(sigB, message, keyA.publicKey)) throw new Error('sigB verifies under key A');
 
-const blobA = execFileSync('python3', [prepare], { input: Buffer.from(keyA.publicKey).toString('hex') })
-  .toString()
-  .trim();
+const prepareBlob = (publicKey) =>
+  execFileSync('python3', [prepare], { input: Buffer.from(publicKey).toString('hex') }).toString().trim();
+const blobA = prepareBlob(keyA.publicKey);
+const blobB = prepareBlob(keyB.publicKey);
 
 mkdirSync(outDir, { recursive: true });
 writeFileSync(
@@ -60,4 +61,5 @@ writeFileSync(
   ) + '\n',
 );
 writeFileSync(join(outDir, 'key-a.blob.hex'), blobA + '\n');
+writeFileSync(join(outDir, 'key-b.blob.hex'), blobB + '\n');
 console.log(`wrote fixtures to ${outDir} (blob ${blobA.replace(/^0x/, '').length / 2} bytes)`);

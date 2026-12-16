@@ -12,6 +12,8 @@ evm_version = "osaka"
 optimizer = true
 optimizer_runs = 10000
 via_ir = true
+# Tests sign with the CLI code (node) through vm.ffi.
+ffi = true
 remappings = [
     "mldsa/=lib/evm-ml-dsa-verifier/src/",
     "forge-std/=lib/evm-ml-dsa-verifier/lib/forge-std/src/",

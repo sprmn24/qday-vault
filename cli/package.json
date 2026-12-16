@@ -1,0 +1,14 @@
+{
+  "name": "qday-vault-cli",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Key generation, key validation and signing for Q-Day Vault",
+  "license": "MIT",
+  "scripts": {
+    "fixtures": "node scripts/gen-fixtures.mjs"
+  },
+  "dependencies": {
+    "@noble/post-quantum": "0.8.0"
+  }
+}

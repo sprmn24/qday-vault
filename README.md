@@ -23,6 +23,20 @@ Q-Day Vault brings the same hybrid idea to the account layer, today, without wai
 3. To withdraw, the owner signs the operation with both keys. Anyone can submit it.
 4. The vault checks the nonce, chain ID and its own address, verifies the ECDSA signature, verifies the ML-DSA-44 signature on-chain, and only then executes.
 
+Both keys sign the same [EIP-712](https://eips.ethereum.org/EIPS/eip-712) digest:
+
+```
+Execute(address to,uint256 value,bytes data,uint256 nonce,uint256 deadline)
+domain: name "QDayVault", version "1", chainId, verifyingContract = the vault
+```
+
+Every administrative action, including key rotation, is itself an `execute` call to the vault, so it needs both keys.
+
+| Contract | Purpose |
+|---|---|
+| [`QDayVault`](src/QDayVault.sol) | Holds funds; runs an operation only when both signatures are valid |
+| [`QDayVaultFactory`](src/QDayVaultFactory.sol) | Registers prepared ML-DSA-44 keys and creates vaults at deterministic addresses |
+
 ## Q-Day Challenge (planned)
 
 A vault on QMS Testnet whose ECDSA private key is published. It simulates the day a quantum computer breaks ECDSA. If you can withdraw the funds with the ECDSA key alone, they are yours.
@@ -30,7 +44,7 @@ A vault on QMS Testnet whose ECDSA private key is published. It simulates the da
 ## Roadmap
 
 - [x] ML-DSA-44 verifier integrated, NIST ACVP vectors passing
-- [ ] Vault and factory contracts with tests
+- [x] Vault and factory contracts with tests
 - [ ] CLI: key generation, key validation, signing, submission
 - [ ] Deployed and verified on QMS Testnet
 - [ ] Q-Day Challenge vault
@@ -46,11 +60,18 @@ cd qday-vault
 forge test -vv
 ```
 
-What the tests cover today:
+What the tests cover today (34 tests):
 
-- Signatures made with `@noble/post-quantum`, the library the CLI signs with, verify on-chain.
-- A different message, a signature from another key, a non-empty context string, a truncated signature, an unknown key blob, and every single-byte flip (fuzzed) are all rejected.
-- One verification of a 32-byte digest costs about 1.41M gas.
+- **The Q-Day property.** With the ECDSA key known to an attacker, neither withdrawing nor rotating keys works without the vault's ML-DSA-44 key.
+- **Both keys are required.** A valid ML-DSA-44 signature with the wrong ECDSA key is rejected too.
+- **Replay protection.** A used operation, the same operation on another vault, and the same operation on another chain are all rejected.
+- **Signature rules.** Expired deadlines, changed fields, malleable (high-s) and malformed ECDSA signatures are rejected.
+- **Execution.** Native transfers, token transfers, relayed submission, failed calls (nonce not consumed) and reentrancy.
+- **Key rotation**, only through a two-key operation, after which the old keys stop working.
+- **Factory.** Deterministic addresses, idempotent key registration and vault creation, published public keys.
+- **Interop.** Operation digests are computed by the CLI code in JavaScript and must equal the contract's. ML-DSA-44 signatures come from `@noble/post-quantum`.
+
+Gas (execution only, measured in the tests; a transaction adds the base cost and calldata): one `execute` with a native transfer and both signatures verified is about 1.30M; registering a key is about 4.19M, once per key.
 
 The verifier's own suite (320 tests: NIST ACVP vectors, Wycheproof, fuzzing) passes at the pinned commit; run it from `lib/evm-ml-dsa-verifier` as described in its README.
 

@@ -16,6 +16,14 @@ jobs:
         with:
           version: nightly
 
+      # The vault tests sign operations with the CLI code through vm.ffi.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install CLI dependencies
+        run: npm --prefix cli ci
+
       - name: Run tests
         run: forge test -vv
 

@@ -29,12 +29,38 @@ A vault on QMS Testnet whose ECDSA private key is published. It simulates the da
 
 ## Roadmap
 
-- [ ] ML-DSA-44 verifier integrated, NIST ACVP vectors passing
+- [x] ML-DSA-44 verifier integrated, NIST ACVP vectors passing
 - [ ] Vault and factory contracts with tests
 - [ ] CLI: key generation, key validation, signing, submission
 - [ ] Deployed and verified on QMS Testnet
 - [ ] Q-Day Challenge vault
 - [ ] Session keys for AI agents, granted and revoked with the post-quantum key
+
+## Build and test
+
+Requires [Foundry](https://getfoundry.sh) (nightly, for the `osaka` EVM target) and Node.js 22.
+
+```bash
+git clone --recursive https://github.com/sprmn24/qday-vault.git
+cd qday-vault
+forge test -vv
+```
+
+What the tests cover today:
+
+- Signatures made with `@noble/post-quantum`, the library the CLI signs with, verify on-chain.
+- A different message, a signature from another key, a non-empty context string, a truncated signature, an unknown key blob, and every single-byte flip (fuzzed) are all rejected.
+- One verification of a 32-byte digest costs about 1.41M gas.
+
+The verifier's own suite (320 tests: NIST ACVP vectors, Wycheproof, fuzzing) passes at the pinned commit; run it from `lib/evm-ml-dsa-verifier` as described in its README.
+
+Test fixtures are generated from fixed public seeds and are reproducible:
+
+```bash
+npm --prefix cli ci
+npm --prefix cli run fixtures
+git diff --exit-code test/fixtures
+```
 
 ## Security
 

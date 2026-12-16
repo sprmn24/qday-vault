@@ -1,0 +1,12 @@
+# Foundry
+out/
+cache/
+broadcast/*/31337/
+
+# Node
+node_modules/
+
+# Local secrets and deployment outputs
+.env
+*.keystore
+deployments/local/

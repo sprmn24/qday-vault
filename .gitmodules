@@ -1,0 +1,3 @@
+[submodule "lib/evm-ml-dsa-verifier"]
+	path = lib/evm-ml-dsa-verifier
+	url = https://github.com/fireblocks-labs/evm-ml-dsa-verifier

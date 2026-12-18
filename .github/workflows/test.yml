@@ -49,3 +49,24 @@ jobs:
 
       - name: Fixtures must be reproducible
         run: git diff --exit-code test/fixtures
+
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: nightly
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install CLI dependencies
+        run: npm --prefix cli ci
+
+      - name: Deploy, withdraw and attempt the Q-Day attack on a local chain
+        run: script/e2e-local.sh

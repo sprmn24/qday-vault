@@ -27,7 +27,7 @@ jobs:
       - name: Run tests
         run: forge test -vv
 
-  fixtures:
+  cli:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -40,6 +40,9 @@ jobs:
 
       - name: Install CLI dependencies
         run: npm --prefix cli ci
+
+      - name: Run CLI tests
+        run: npm --prefix cli test
 
       - name: Regenerate fixtures
         run: npm --prefix cli run fixtures

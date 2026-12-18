@@ -6,7 +6,8 @@
   "description": "Key generation, key validation and signing for Q-Day Vault",
   "license": "MIT",
   "scripts": {
-    "fixtures": "node scripts/gen-fixtures.mjs"
+    "fixtures": "node scripts/gen-fixtures.mjs",
+    "test": "node --test"
   },
   "dependencies": {
     "@noble/post-quantum": "0.8.0"

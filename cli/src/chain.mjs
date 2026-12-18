@@ -1,0 +1,129 @@
+// Minimal JSON-RPC client and the vault/factory reads the CLI needs.
+import { keccak_256 } from '@noble/hashes/sha3.js';
+import { toAddress, toUint256, hexToBytes, bytesToHex } from './eip712.mjs';
+import { toChecksumAddress } from './ecdsa.mjs';
+import constants from './constants.json' with { type: 'json' };
+
+export { constants };
+
+const utf8 = (s) => new TextEncoder().encode(s);
+export const selector = (signature) => bytesToHex(keccak_256(utf8(signature)).subarray(0, 4));
+export const EMPTY_CODEHASH = bytesToHex(keccak_256(new Uint8Array(0)));
+
+export class Rpc {
+  constructor(url) {
+    if (!/^https?:\/\//.test(url ?? '')) throw new TypeError(`rpc: expected an http(s) URL, got ${JSON.stringify(url)}`);
+    this.url = url;
+    this.id = 0;
+  }
+
+  async call(method, params) {
+    const res = await fetch(this.url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: ++this.id, method, params }),
+    });
+    if (!res.ok) throw new Error(`rpc ${method}: HTTP ${res.status}`);
+    const body = await res.json();
+    if (body.error) throw new Error(`rpc ${method}: ${body.error.message ?? JSON.stringify(body.error)}`);
+    return body.result;
+  }
+
+  async chainId() {
+    return BigInt(await this.call('eth_chainId', []));
+  }
+
+  async code(address) {
+    return hexToBytes(await this.call('eth_getCode', [address, 'latest']));
+  }
+
+  /** EXTCODEHASH semantics for an account with or without code. */
+  async codehash(address) {
+    const code = await this.code(address);
+    return code.length === 0 ? EMPTY_CODEHASH : bytesToHex(keccak_256(code));
+  }
+
+  async ethCall(to, data) {
+    return hexToBytes(await this.call('eth_call', [{ to, data }, 'latest']));
+  }
+}
+
+const word = (v) => toUint256(v).toString(16).padStart(64, '0');
+const addressWord = (a) => toAddress(a).toString(16).padStart(64, '0');
+
+function readWord(bytes, index = 0) {
+  if (bytes.length < 32 * (index + 1)) throw new Error('rpc: short return data');
+  return bytes.subarray(32 * index, 32 * (index + 1));
+}
+const asUint = (b) => BigInt(bytesToHex(b));
+const asAddress = (b) => toChecksumAddress(b.subarray(12));
+const asBytes32 = (b) => bytesToHex(b);
+
+/** Live state of a vault. */
+export async function readVault(rpc, vault) {
+  toAddress(vault, 'vault');
+  const get = async (sig) => readWord(await rpc.ethCall(vault, selector(sig)));
+  const [codehash, ecdsaSigner, pkBlob, pkBlobCodehash, nonce, keyEpoch, chainId, balance] = await Promise.all([
+    rpc.codehash(vault),
+    get('ecdsaSigner()').then(asAddress),
+    get('pkBlob()').then(asAddress),
+    get('pkBlobCodehash()').then(asBytes32),
+    get('nonce()').then(asUint),
+    get('keyEpoch()').then(asUint),
+    rpc.chainId(),
+    rpc.call('eth_getBalance', [vault, 'latest']).then(BigInt),
+  ]);
+  return { vault, codehash, ecdsaSigner, pkBlob, pkBlobCodehash, nonce, keyEpoch, chainId, balance };
+}
+
+/** factory.vaultAddress(ecdsaSigner, pkBlob, expectedPkBlobCodehash, salt) */
+export async function predictVault(rpc, factory, ecdsaSigner, pkBlob, blobCodehash, salt) {
+  const data =
+    selector('vaultAddress(address,address,bytes32,bytes32)') +
+    addressWord(ecdsaSigner) +
+    addressWord(pkBlob) +
+    word(blobCodehash) +
+    word(salt);
+  return asAddress(readWord(await rpc.ethCall(factory, data)));
+}
+
+/** Address factory.registerKey deploys a blob to (CREATE2, salt keccak256(pk)). */
+export function blobAddress(factory, publicKey, blob) {
+  const n = blob.length;
+  const initCode = new Uint8Array(14 + n);
+  initCode.set([0x61, n >> 8, n & 0xff, 0x60, 0x0e, 0x60, 0x00, 0x39, 0x61, n >> 8, n & 0xff, 0x60, 0x00, 0xf3]);
+  initCode.set(blob, 14);
+  const pre = new Uint8Array(85);
+  pre[0] = 0xff;
+  pre.set(hexToBytes('0x' + toAddress(factory).toString(16).padStart(40, '0')), 1);
+  pre.set(keccak_256(publicKey), 21);
+  pre.set(keccak_256(initCode), 53);
+  return toChecksumAddress(keccak_256(pre).subarray(12));
+}
+
+function encodeBytes(bytes) {
+  const len = word(bytes.length);
+  const padded = Buffer.alloc(Math.ceil(bytes.length / 32) * 32);
+  Buffer.from(bytes).copy(padded);
+  return len + padded.toString('hex');
+}
+
+/** Calldata for QDayVault.execute(to, value, data, deadline, ecdsaSig, mldsaSig). */
+export function encodeExecute({ to, value, data, deadline }, ecdsaSignature, mldsaSignature) {
+  const dataBytes = hexToBytes(data);
+  const tails = [dataBytes, ecdsaSignature, mldsaSignature].map(encodeBytes);
+  const head = 6 * 32;
+  const off1 = head;
+  const off2 = off1 + tails[0].length / 2;
+  const off3 = off2 + tails[1].length / 2;
+  return (
+    selector('execute(address,uint256,bytes,uint256,bytes,bytes)') +
+    addressWord(to) +
+    word(value) +
+    word(off1) +
+    word(deadline) +
+    word(off2) +
+    word(off3) +
+    tails.join('')
+  );
+}

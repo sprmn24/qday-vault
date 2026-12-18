@@ -1,33 +1,38 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.30;
 
-import {IMLDSAVerifier} from "mldsa/IMLDSAVerifier.sol";
 import {QDayVault} from "./QDayVault.sol";
 
 /// @title QDayVaultFactory
-/// @notice Registers prepared ML-DSA-44 public keys and creates vaults at
+/// @notice Deploys prepared ML-DSA-44 public-key blobs and creates vaults at
 ///         deterministic addresses.
-/// @dev    The verifier cannot check on-chain that a blob is the correct
-///         preparation of a genuine public key; that check is too expensive.
-///         `registerKey` therefore publishes the raw 1,312-byte public key in
-///         an event, so anyone can recompute the blob off-chain and compare it
-///         with the deployed code before trusting a vault.
+/// @dev    Nothing here proves that a blob is the correct preparation of a
+///         genuine, non-degenerate public key; that check is too expensive
+///         on-chain. The trust model is client-side derivation (shape (b) in
+///         the verifier's SAFETY.md, section 3.1): the key owner generates the
+///         key locally, validates it, computes the blob, and commits to the
+///         blob's code hash when creating the vault or rotating to it.
+///
+///         For third parties, every blob address is bound to exactly one
+///         (publicKey, blob) pair, because both are inputs to its CREATE2
+///         address. `publicKeyHashOf(blob)` returns the hash of the public key
+///         that was submitted with that blob. Look keys up by blob address,
+///         never by public-key hash alone, and recompute the blob from the
+///         public key before trusting it.
 contract QDayVaultFactory {
     uint256 public constant PUBLIC_KEY_SIZE = 1_312;
     uint256 public constant PK_BLOB_SIZE = 20_545;
 
-    IMLDSAVerifier public immutable verifier;
+    /// @notice keccak256 of the raw public key submitted with each blob.
+    mapping(address pkBlob => bytes32 publicKeyHash) public publicKeyHashOf;
 
     event KeyRegistered(address indexed pkBlob, bytes32 indexed publicKeyHash, bytes publicKey);
     event VaultCreated(address indexed vault, address indexed ecdsaSigner, address indexed pkBlob, bytes32 salt);
 
     error InvalidPublicKey();
     error InvalidKeyBlob();
+    error InvalidSigner();
     error DeploymentFailed();
-
-    constructor(IMLDSAVerifier verifier_) {
-        verifier = verifier_;
-    }
 
     /// @notice Deploy `blob` as a data contract, or return the existing one.
     /// @param publicKey Standard 1,312-byte ML-DSA-44 public key.
@@ -47,17 +52,24 @@ contract QDayVaultFactory {
         }
         if (deployed == address(0) || deployed != pkBlob) revert DeploymentFailed();
 
+        publicKeyHashOf[pkBlob] = salt;
         emit KeyRegistered(pkBlob, salt, publicKey);
     }
 
     /// @notice Create a vault for the given keys, or return it if it already
-    ///         exists. The address depends on all three arguments, so a call
-    ///         that lands first with the same arguments creates the same vault.
-    function createVault(address ecdsaSigner, address pkBlob, bytes32 salt) external returns (QDayVault vault) {
-        address predicted = vaultAddress(ecdsaSigner, pkBlob, salt);
+    ///         exists. The address depends on all arguments, so a call that
+    ///         lands first with the same arguments creates the same vault.
+    /// @dev    A returned vault may have rotated its keys since creation.
+    ///         Read its live `ecdsaSigner`, `pkBlob` and `pkBlobCodehash`
+    ///         before funding it.
+    function createVault(address ecdsaSigner, address pkBlob, bytes32 expectedPkBlobCodehash, bytes32 salt)
+        external
+        returns (QDayVault vault)
+    {
+        address predicted = vaultAddress(ecdsaSigner, pkBlob, expectedPkBlobCodehash, salt);
         if (predicted.code.length != 0) return QDayVault(payable(predicted));
 
-        vault = new QDayVault{salt: salt}(verifier, ecdsaSigner, pkBlob);
+        vault = new QDayVault{salt: salt}(ecdsaSigner, pkBlob, expectedPkBlobCodehash);
         emit VaultCreated(address(vault), ecdsaSigner, pkBlob, salt);
     }
 
@@ -67,9 +79,18 @@ contract QDayVaultFactory {
     }
 
     /// @notice Address `createVault` deploys to for the same arguments.
-    function vaultAddress(address ecdsaSigner, address pkBlob, bytes32 salt) public view returns (address) {
-        bytes memory initCode =
-            abi.encodePacked(type(QDayVault).creationCode, abi.encode(verifier, ecdsaSigner, pkBlob));
+    ///         Reverts for arguments a vault can never be created with, so
+    ///         nobody prefunds an address that can never hold code.
+    function vaultAddress(address ecdsaSigner, address pkBlob, bytes32 expectedPkBlobCodehash, bytes32 salt)
+        public
+        view
+        returns (address)
+    {
+        if (ecdsaSigner == address(0)) revert InvalidSigner();
+        if (expectedPkBlobCodehash == bytes32(0) || expectedPkBlobCodehash == keccak256("")) revert InvalidKeyBlob();
+        bytes memory initCode = abi.encodePacked(
+            type(QDayVault).creationCode, abi.encode(ecdsaSigner, pkBlob, expectedPkBlobCodehash)
+        );
         return _predict(salt, keccak256(initCode));
     }
 

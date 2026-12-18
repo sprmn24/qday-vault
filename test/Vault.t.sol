@@ -21,9 +21,42 @@ contract MockToken {
     }
 }
 
+/// Reports failure with `false` instead of reverting.
+contract FalseToken {
+    function transfer(address, uint256) external pure returns (bool) {
+        return false;
+    }
+}
+
+/// Pre-standard token that returns nothing.
+contract NoReturnToken {
+    mapping(address => uint256) public balanceOf;
+
+    function mint(address to, uint256 amount) external {
+        balanceOf[to] += amount;
+    }
+
+    function transfer(address to, uint256 amount) external {
+        balanceOf[msg.sender] -= amount;
+        balanceOf[to] += amount;
+    }
+}
+
 contract Reverter {
     fallback() external payable {
         revert("nope");
+    }
+}
+
+contract Toggle {
+    bool public open;
+
+    function setOpen(bool v) external {
+        open = v;
+    }
+
+    fallback() external payable {
+        require(open, "closed");
     }
 }
 
@@ -31,6 +64,13 @@ contract Reverter {
 contract Reenterer {
     fallback() external payable {
         QDayVault(payable(msg.sender)).execute(address(this), 0, "", type(uint256).max, "", "");
+    }
+}
+
+/// A verifier that accepts everything. Used to show the vault refuses it.
+contract AcceptAllVerifier {
+    function verify(address, bytes calldata, bytes calldata) external pure returns (bool) {
+        return true;
     }
 }
 
@@ -54,6 +94,8 @@ contract VaultTest is MLDSADeployer {
     QDayVault internal vault;
     address internal blobA;
     address internal blobB;
+    bytes32 internal hashA;
+    bytes32 internal hashB;
     bytes internal publicKeyA;
     bytes internal publicKeyB;
     address internal owner;
@@ -61,19 +103,49 @@ contract VaultTest is MLDSADeployer {
 
     function setUp() public {
         verifier = deployVerifier();
-        factory = new QDayVaultFactory(verifier);
+        factory = new QDayVaultFactory();
 
         string memory json = vm.readFile("test/fixtures/mldsa44.json");
         publicKeyA = vm.parseJsonBytes(json, ".publicKeyA");
         publicKeyB = vm.parseJsonBytes(json, ".publicKeyB");
-        blobA = factory.registerKey(publicKeyA, vm.parseBytes(_readHex("test/fixtures/key-a.blob.hex")));
-        blobB = factory.registerKey(publicKeyB, vm.parseBytes(_readHex("test/fixtures/key-b.blob.hex")));
+        bytes memory rawA = vm.parseBytes(_readHex("test/fixtures/key-a.blob.hex"));
+        bytes memory rawB = vm.parseBytes(_readHex("test/fixtures/key-b.blob.hex"));
+        // In real use these hashes are computed off-chain from the validated key.
+        hashA = keccak256(rawA);
+        hashB = keccak256(rawB);
+        blobA = factory.registerKey(publicKeyA, rawA);
+        blobB = factory.registerKey(publicKeyB, rawB);
 
         owner = vm.addr(OWNER_KEY);
         recipient = makeAddr("recipient");
-        vault = factory.createVault(owner, blobA, bytes32("vault-1"));
+        vault = factory.createVault(owner, blobA, hashA, bytes32("vault-1"));
         vm.deal(address(vault), 10 ether);
         vm.warp(1_800_000_000);
+    }
+
+    // ------------------------------------------------------- verifier pinning
+
+    function test_verifierIsPinnedDeterministicDeployment() public view {
+        assertEq(address(verifier), address(vault.VERIFIER()), "verifier address");
+        assertEq(address(verifier).codehash, vault.VERIFIER_CODEHASH(), "verifier code hash");
+        // Anyone can reproduce the address from the published init code.
+        assertEq(create2Address(verifierInitCode(create2Address(helperInitCode()))), address(verifier));
+    }
+
+    function test_rejectsVaultWithoutGenuineVerifier() public {
+        vm.etch(address(verifier), address(new AcceptAllVerifier()).code);
+        vm.expectRevert(QDayVault.InvalidVerifier.selector);
+        factory.createVault(owner, blobA, hashA, bytes32("vault-x"));
+    }
+
+    /// Even if the code at the verifier address changed after creation, an
+    /// accept-all verifier would not be trusted.
+    function test_verifierCodeSwapRejected() public {
+        vm.etch(address(verifier), address(new AcceptAllVerifier()).code);
+        Op memory op = _op(makeAddr("attacker"), 10 ether, "");
+        bytes32 digest = vault.hashExecute(op.to, op.value, op.data, 0, op.deadline);
+        vm.expectRevert(QDayVault.BadMldsaSignature.selector);
+        vault.execute(op.to, op.value, op.data, op.deadline, _ecdsa(OWNER_KEY, digest), new bytes(2420));
     }
 
     // ------------------------------------------------------------ happy paths
@@ -99,16 +171,6 @@ contract VaultTest is MLDSADeployer {
         vault.execute(op.to, op.value, op.data, op.deadline, e, m);
     }
 
-    function test_executeTransfersToken() public {
-        MockToken token = new MockToken();
-        token.mint(address(vault), 100);
-        Op memory op = _op(address(token), 0, abi.encodeCall(MockToken.transfer, (recipient, 40)));
-        (bytes memory e, bytes memory m) = _sign("key-a", OWNER_KEY, vault, op, 0);
-        vault.execute(op.to, op.value, op.data, op.deadline, e, m);
-        assertEq(token.balanceOf(recipient), 40);
-        assertEq(token.balanceOf(address(vault)), 60);
-    }
-
     function test_anyoneCanSubmit() public {
         Op memory op = _op(recipient, 1 ether, "");
         (bytes memory e, bytes memory m) = _sign("key-a", OWNER_KEY, vault, op, 0);
@@ -122,6 +184,48 @@ contract VaultTest is MLDSADeployer {
         (bool ok,) = address(vault).call{value: 1 ether}("");
         assertTrue(ok);
         assertEq(address(vault).balance, 11 ether);
+    }
+
+    // ---------------------------------------------------------------- tokens
+
+    function test_transferTokenChecked() public {
+        MockToken token = new MockToken();
+        token.mint(address(vault), 100);
+        _run(_op(address(vault), 0, abi.encodeCall(QDayVault.transferToken, (address(token), recipient, 40))));
+        assertEq(token.balanceOf(recipient), 40);
+        assertEq(token.balanceOf(address(vault)), 60);
+    }
+
+    function test_transferTokenAcceptsNoReturnToken() public {
+        NoReturnToken token = new NoReturnToken();
+        token.mint(address(vault), 100);
+        _run(_op(address(vault), 0, abi.encodeCall(QDayVault.transferToken, (address(token), recipient, 40))));
+        assertEq(token.balanceOf(recipient), 40);
+    }
+
+    /// A token returning false makes transferToken revert, so the nonce is kept.
+    function test_transferTokenRevertsOnFalse() public {
+        FalseToken token = new FalseToken();
+        Op memory op = _op(address(vault), 0, abi.encodeCall(QDayVault.transferToken, (address(token), recipient, 1)));
+        (bytes memory e, bytes memory m) = _sign("key-a", OWNER_KEY, vault, op, 0);
+        vm.expectRevert(
+            abi.encodeWithSelector(QDayVault.CallFailed.selector, abi.encodeWithSelector(QDayVault.TokenTransferFailed.selector))
+        );
+        vault.execute(op.to, op.value, op.data, op.deadline, e, m);
+        assertEq(vault.nonce(), 0);
+    }
+
+    /// Documented behaviour: a raw call to such a token succeeds at the EVM
+    /// level, so it consumes the nonce. This is why transferToken exists.
+    function test_rawCallToFalseTokenConsumesNonce() public {
+        FalseToken token = new FalseToken();
+        _run(_op(address(token), 0, abi.encodeCall(FalseToken.transfer, (recipient, 1))));
+        assertEq(vault.nonce(), 1);
+    }
+
+    function test_transferTokenOnlyThroughExecute() public {
+        vm.expectRevert(QDayVault.OnlySelf.selector);
+        vault.transferToken(address(0), recipient, 1);
     }
 
     // ------------------------------------------------- the Q-Day property
@@ -146,11 +250,65 @@ contract VaultTest is MLDSADeployer {
 
     /// Rotating to attacker-controlled keys also needs the ML-DSA-44 key.
     function test_qday_ecdsaKeyAloneCannotRotateKeys() public {
-        Op memory op = _op(address(vault), 0, abi.encodeCall(QDayVault.rotateKeys, (makeAddr("attacker"), blobB)));
+        Op memory op =
+            _op(address(vault), 0, abi.encodeCall(QDayVault.rotateKeys, (makeAddr("attacker"), blobB, hashB)));
         (bytes memory e, bytes memory wrongPq) = _sign("key-b", OWNER_KEY, vault, op, 0);
         vm.expectRevert(QDayVault.BadMldsaSignature.selector);
         vault.execute(op.to, op.value, op.data, op.deadline, e, wrongPq);
         assertEq(vault.pkBlob(), blobA);
+    }
+
+    /// The attacker holds the ECDSA key and a genuine ML-DSA-44 signature for
+    /// one operation. Changing any signed field and re-signing only the ECDSA
+    /// part must not get the altered operation through.
+    function test_qday_mldsaSignatureNotTransferableToAlteredOperation() public {
+        Op memory signed = _op(recipient, 1 ether, hex"01");
+        (, bytes memory m) = _sign("key-a", OWNER_KEY, vault, signed, 0);
+
+        Op[4] memory altered = [
+            Op(makeAddr("attacker"), signed.value, signed.data, signed.deadline),
+            Op(signed.to, 10 ether, signed.data, signed.deadline),
+            Op(signed.to, signed.value, hex"02", signed.deadline),
+            Op(signed.to, signed.value, signed.data, signed.deadline + 1)
+        ];
+        for (uint256 i; i < altered.length; ++i) {
+            Op memory op = altered[i];
+            bytes32 digest = vault.hashExecute(op.to, op.value, op.data, 0, op.deadline);
+            vm.expectRevert(QDayVault.BadMldsaSignature.selector);
+            vault.execute(op.to, op.value, op.data, op.deadline, _ecdsa(OWNER_KEY, digest), m);
+        }
+        assertEq(vault.nonce(), 0);
+    }
+
+    function test_qday_mldsaSignatureNotReplayableAtNextNonce() public {
+        Op memory op = _op(recipient, 1 ether, "");
+        (bytes memory e, bytes memory m) = _sign("key-a", OWNER_KEY, vault, op, 0);
+        vault.execute(op.to, op.value, op.data, op.deadline, e, m);
+
+        bytes32 next = vault.hashExecute(op.to, op.value, op.data, 1, op.deadline);
+        vm.expectRevert(QDayVault.BadMldsaSignature.selector);
+        vault.execute(op.to, op.value, op.data, op.deadline, _ecdsa(OWNER_KEY, next), m);
+        assertEq(recipient.balance, 1 ether);
+    }
+
+    function test_qday_mldsaSignatureNotReplayableOnOtherVault() public {
+        QDayVault other = factory.createVault(owner, blobA, hashA, bytes32("vault-2"));
+        vm.deal(address(other), 10 ether);
+        Op memory op = _op(recipient, 1 ether, "");
+        (, bytes memory m) = _sign("key-a", OWNER_KEY, vault, op, 0);
+
+        bytes32 digest = other.hashExecute(op.to, op.value, op.data, 0, op.deadline);
+        vm.expectRevert(QDayVault.BadMldsaSignature.selector);
+        other.execute(op.to, op.value, op.data, op.deadline, _ecdsa(OWNER_KEY, digest), m);
+    }
+
+    function test_qday_mldsaSignatureNotReplayableOnOtherChain() public {
+        Op memory op = _op(recipient, 1 ether, "");
+        (, bytes memory m) = _sign("key-a", OWNER_KEY, vault, op, 0);
+        vm.chainId(19480);
+        bytes32 digest = vault.hashExecute(op.to, op.value, op.data, 0, op.deadline);
+        vm.expectRevert(QDayVault.BadMldsaSignature.selector);
+        vault.execute(op.to, op.value, op.data, op.deadline, _ecdsa(OWNER_KEY, digest), m);
     }
 
     function test_mldsaKeyAloneCannotWithdraw() public {
@@ -172,31 +330,6 @@ contract VaultTest is MLDSADeployer {
         assertEq(recipient.balance, 1 ether);
     }
 
-    function test_crossVaultReplayRejected() public {
-        QDayVault other = factory.createVault(owner, blobA, bytes32("vault-2"));
-        vm.deal(address(other), 10 ether);
-        Op memory op = _op(recipient, 1 ether, "");
-        (bytes memory e, bytes memory m) = _sign("key-a", OWNER_KEY, vault, op, 0);
-
-        vm.expectRevert(QDayVault.BadEcdsaSignature.selector);
-        other.execute(op.to, op.value, op.data, op.deadline, e, m);
-    }
-
-    function test_crossChainReplayRejected() public {
-        Op memory op = _op(recipient, 1 ether, "");
-        (bytes memory e, bytes memory m) = _sign("key-a", OWNER_KEY, vault, op, 0);
-        vm.chainId(19480);
-        vm.expectRevert(QDayVault.BadEcdsaSignature.selector);
-        vault.execute(op.to, op.value, op.data, op.deadline, e, m);
-    }
-
-    function test_changedFieldRejected() public {
-        Op memory op = _op(recipient, 1 ether, "");
-        (bytes memory e, bytes memory m) = _sign("key-a", OWNER_KEY, vault, op, 0);
-        vm.expectRevert(QDayVault.BadEcdsaSignature.selector);
-        vault.execute(op.to, 2 ether, op.data, op.deadline, e, m);
-    }
-
     // ------------------------------------------------------- signature rules
 
     function test_expiredRejected() public {
@@ -212,12 +345,12 @@ contract VaultTest is MLDSADeployer {
         (, bytes memory m) = _sign("key-a", OWNER_KEY, vault, op, 0);
         bytes32 digest = vault.hashExecute(op.to, op.value, op.data, 0, op.deadline);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(OWNER_KEY, digest);
-        // Same signature, malleated: (r, n - s, v flipped).
-        bytes memory malleated = abi.encodePacked(r, bytes32(SECP256K1_N - uint256(s)), v == 27 ? uint8(28) : uint8(27));
-        assertEq(ecrecover(digest, uint8(malleated[64]), r, bytes32(SECP256K1_N - uint256(s))), owner);
+        bytes32 highS = bytes32(SECP256K1_N - uint256(s));
+        uint8 flipped = v == 27 ? 28 : 27;
+        assertEq(ecrecover(digest, flipped, r, highS), owner);
 
         vm.expectRevert(QDayVault.BadEcdsaSignature.selector);
-        vault.execute(op.to, op.value, op.data, op.deadline, malleated, m);
+        vault.execute(op.to, op.value, op.data, op.deadline, abi.encodePacked(r, highS, flipped), m);
     }
 
     function test_badEcdsaLengthRejected() public {
@@ -233,9 +366,26 @@ contract VaultTest is MLDSADeployer {
         Reverter target = new Reverter();
         Op memory op = _op(address(target), 0, "");
         (bytes memory e, bytes memory m) = _sign("key-a", OWNER_KEY, vault, op, 0);
-        vm.expectRevert(abi.encodeWithSelector(QDayVault.CallFailed.selector, abi.encodeWithSignature("Error(string)", "nope")));
+        vm.expectRevert(
+            abi.encodeWithSelector(QDayVault.CallFailed.selector, abi.encodeWithSignature("Error(string)", "nope"))
+        );
         vault.execute(op.to, op.value, op.data, op.deadline, e, m);
         assertEq(vault.nonce(), 0);
+    }
+
+    function test_retryAfterTargetFailureSucceeds() public {
+        Toggle target = new Toggle();
+        Op memory op = _op(address(target), 0, "");
+        (bytes memory e, bytes memory m) = _sign("key-a", OWNER_KEY, vault, op, 0);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(QDayVault.CallFailed.selector, abi.encodeWithSignature("Error(string)", "closed"))
+        );
+        vault.execute(op.to, op.value, op.data, op.deadline, e, m);
+
+        target.setOpen(true);
+        vault.execute(op.to, op.value, op.data, op.deadline, e, m);
+        assertEq(vault.nonce(), 1);
     }
 
     function test_reentrancyBlocked() public {
@@ -248,26 +398,68 @@ contract VaultTest is MLDSADeployer {
         vault.execute(op.to, op.value, op.data, op.deadline, e, m);
     }
 
+    // ------------------------------------------------------------ key blobs
+
+    function test_rejectsBlobWithUnexpectedCodehash() public {
+        vm.expectRevert(QDayVault.InvalidKeyBlob.selector);
+        factory.createVault(owner, blobA, hashB, bytes32("vault-x"));
+    }
+
+    function test_rotationRejectsBlobWithUnexpectedCodehash() public {
+        Op memory op = _op(address(vault), 0, abi.encodeCall(QDayVault.rotateKeys, (owner, blobB, hashA)));
+        (bytes memory e, bytes memory m) = _sign("key-a", OWNER_KEY, vault, op, 0);
+        vm.expectRevert(
+            abi.encodeWithSelector(QDayVault.CallFailed.selector, abi.encodeWithSelector(QDayVault.InvalidKeyBlob.selector))
+        );
+        vault.execute(op.to, op.value, op.data, op.deadline, e, m);
+        assertEq(vault.pkBlob(), blobA);
+    }
+
+    /// If the bytes at the stored blob address ever differed from the
+    /// committed hash, no signature would verify, not even the owner's.
+    function test_blobCodeSwapRejected() public {
+        Op memory op = _op(recipient, 1 ether, "");
+        (bytes memory e, bytes memory m) = _sign("key-a", OWNER_KEY, vault, op, 0);
+        vm.etch(blobA, blobB.code);
+        vm.expectRevert(QDayVault.BadMldsaSignature.selector);
+        vault.execute(op.to, op.value, op.data, op.deadline, e, m);
+
+        (e, m) = _sign("key-b", OWNER_KEY, vault, op, 0);
+        vm.expectRevert(QDayVault.BadMldsaSignature.selector);
+        vault.execute(op.to, op.value, op.data, op.deadline, e, m);
+    }
+
+    function test_rejectsInvalidKeys() public {
+        vm.expectRevert(QDayVault.InvalidSigner.selector);
+        new QDayVault(address(0), blobA, hashA);
+
+        address eoa = makeAddr("not-a-blob");
+        vm.expectRevert(QDayVault.InvalidKeyBlob.selector);
+        new QDayVault(owner, eoa, eoa.codehash);
+
+        vm.expectRevert(QDayVault.InvalidKeyBlob.selector);
+        new QDayVault(owner, address(verifier), address(verifier).codehash);
+    }
+
     // ---------------------------------------------------------- key rotation
 
     function test_rotateKeysOnlyThroughExecute() public {
         vm.expectRevert(QDayVault.OnlySelf.selector);
-        vault.rotateKeys(makeAddr("attacker"), blobB);
+        vault.rotateKeys(makeAddr("attacker"), blobB, hashB);
     }
 
     function test_rotateKeys() public {
         uint256 newOwnerKey = 0xC0DE;
         address newOwner = vm.addr(newOwnerKey);
 
-        Op memory rotate = _op(address(vault), 0, abi.encodeCall(QDayVault.rotateKeys, (newOwner, blobB)));
-        (bytes memory e, bytes memory m) = _sign("key-a", OWNER_KEY, vault, rotate, 0);
-        vault.execute(rotate.to, rotate.value, rotate.data, rotate.deadline, e, m);
+        _run(_op(address(vault), 0, abi.encodeCall(QDayVault.rotateKeys, (newOwner, blobB, hashB))));
         assertEq(vault.ecdsaSigner(), newOwner);
         assertEq(vault.pkBlob(), blobB);
+        assertEq(vault.keyEpoch(), 1);
 
         // Old keys no longer work.
         Op memory op = _op(recipient, 1 ether, "");
-        (e, m) = _sign("key-a", OWNER_KEY, vault, op, 1);
+        (bytes memory e, bytes memory m) = _sign("key-a", OWNER_KEY, vault, op, 1);
         vm.expectRevert(QDayVault.BadEcdsaSignature.selector);
         vault.execute(op.to, op.value, op.data, op.deadline, e, m);
 
@@ -282,15 +474,25 @@ contract VaultTest is MLDSADeployer {
         assertEq(recipient.balance, 1 ether);
     }
 
-    function test_rejectsInvalidKeys() public {
-        vm.expectRevert(QDayVault.InvalidSigner.selector);
-        factory.createVault(address(0), blobA, bytes32("x"));
+    /// An operation signed in advance under keys A must not come back to life
+    /// when the vault rotates A -> B -> A.
+    function test_rotationInvalidatesPresignedOperations() public {
+        Op memory later = _op(recipient, 1 ether, "");
+        (bytes memory e, bytes memory m) = _signAt("key-a", OWNER_KEY, vault, later, 2, 0);
 
-        vm.expectRevert(QDayVault.InvalidKeyBlob.selector);
-        factory.createVault(owner, makeAddr("not-a-blob"), bytes32("x"));
+        _run(_op(address(vault), 0, abi.encodeCall(QDayVault.rotateKeys, (owner, blobB, hashB))));
+        (bytes memory e2, bytes memory m2) = _sign(
+            "key-b", OWNER_KEY, vault, _op(address(vault), 0, abi.encodeCall(QDayVault.rotateKeys, (owner, blobA, hashA))), 1
+        );
+        vault.execute(
+            address(vault), 0, abi.encodeCall(QDayVault.rotateKeys, (owner, blobA, hashA)), later.deadline, e2, m2
+        );
+        assertEq(vault.pkBlob(), blobA);
+        assertEq(vault.nonce(), 2);
+        assertEq(vault.keyEpoch(), 2);
 
-        vm.expectRevert(QDayVault.InvalidKeyBlob.selector);
-        factory.createVault(owner, address(verifier), bytes32("x"));
+        vm.expectRevert(QDayVault.BadEcdsaSignature.selector);
+        vault.execute(later.to, later.value, later.data, later.deadline, e, m);
     }
 
     // --------------------------------------------------------------- factory
@@ -299,20 +501,36 @@ contract VaultTest is MLDSADeployer {
         bytes memory blob = vm.parseBytes(_readHex("test/fixtures/key-a.blob.hex"));
         assertEq(factory.keyAddress(publicKeyA, blob), blobA);
         assertEq(keccak256(blobA.code), keccak256(blob));
+        assertEq(factory.publicKeyHashOf(blobA), keccak256(publicKeyA));
 
-        address predicted = factory.vaultAddress(owner, blobA, bytes32("vault-3"));
-        assertEq(address(factory.createVault(owner, blobA, bytes32("vault-3"))), predicted);
+        address predicted = factory.vaultAddress(owner, blobA, hashA, bytes32("vault-3"));
+        assertEq(address(factory.createVault(owner, blobA, hashA, bytes32("vault-3"))), predicted);
+    }
+
+    function test_vaultAddressRejectsImpossibleVaults() public {
+        vm.expectRevert(QDayVaultFactory.InvalidSigner.selector);
+        factory.vaultAddress(address(0), blobA, hashA, bytes32("x"));
+        vm.expectRevert(QDayVaultFactory.InvalidKeyBlob.selector);
+        factory.vaultAddress(owner, blobA, bytes32(0), bytes32("x"));
     }
 
     function test_createVaultIsIdempotent() public {
         // A front-runner using the same arguments gets the same vault, and the
         // original call still succeeds instead of reverting.
         vm.prank(makeAddr("front-runner"));
-        QDayVault first = factory.createVault(owner, blobA, bytes32("vault-4"));
-        QDayVault second = factory.createVault(owner, blobA, bytes32("vault-4"));
+        QDayVault first = factory.createVault(owner, blobA, hashA, bytes32("vault-4"));
+        QDayVault second = factory.createVault(owner, blobA, hashA, bytes32("vault-4"));
         assertEq(address(first), address(second));
-        assertEq(first.ecdsaSigner(), owner);
-        assertEq(first.pkBlob(), blobA);
+    }
+
+    /// Documented behaviour: after a rotation, createVault with the original
+    /// arguments returns the same vault, now under the new keys. Clients must
+    /// read the live keys before funding.
+    function test_createVaultAfterRotationReturnsLiveVault() public {
+        _run(_op(address(vault), 0, abi.encodeCall(QDayVault.rotateKeys, (owner, blobB, hashB))));
+        QDayVault again = factory.createVault(owner, blobA, hashA, bytes32("vault-1"));
+        assertEq(address(again), address(vault));
+        assertEq(again.pkBlob(), blobB);
     }
 
     function test_registerKeyIsIdempotent() public {
@@ -320,8 +538,20 @@ contract VaultTest is MLDSADeployer {
         assertEq(factory.registerKey(publicKeyA, blob), blobA);
     }
 
+    /// A blob submitted with the wrong public key lands at its own address,
+    /// and that address reports the public key it was submitted with. It can
+    /// never be confused with the genuine registration.
+    function test_mismatchedRegistrationIsDistinguishable() public {
+        bytes memory rawB = vm.parseBytes(_readHex("test/fixtures/key-b.blob.hex"));
+        address poisoned = factory.registerKey(publicKeyA, rawB);
+        assertTrue(poisoned != blobA && poisoned != blobB);
+        assertEq(factory.publicKeyHashOf(poisoned), keccak256(publicKeyA));
+        assertEq(factory.publicKeyHashOf(blobA), keccak256(publicKeyA));
+        assertTrue(keccak256(poisoned.code) != keccak256(blobA.code));
+    }
+
     function test_registerKeyPublishesPublicKey() public {
-        QDayVaultFactory fresh = new QDayVaultFactory(verifier);
+        QDayVaultFactory fresh = new QDayVaultFactory();
         bytes memory blob = vm.parseBytes(_readHex("test/fixtures/key-a.blob.hex"));
         vm.expectEmit(address(fresh));
         emit QDayVaultFactory.KeyRegistered(fresh.keyAddress(publicKeyA, blob), keccak256(publicKeyA), publicKeyA);
@@ -350,7 +580,9 @@ contract VaultTest is MLDSADeployer {
         public
     {
         vm.assume(data.length < 512);
-        _jsDigest(vault, Op(to, value, data, deadline), nonce_); // asserts equality
+        Op memory op = Op(to, value, data, deadline);
+        bytes memory out = _ffiSign("key-a", vault, op, nonce_, vault.keyEpoch());
+        assertEq(bytes32(_slice(out, 0, 32)), vault.hashExecute(op.to, op.value, op.data, nonce_, op.deadline));
     }
 
     // --------------------------------------------------------------- helpers
@@ -359,28 +591,59 @@ contract VaultTest is MLDSADeployer {
         return Op(to, value, data, block.timestamp + 1 hours);
     }
 
-    /// Returns the ECDSA and ML-DSA-44 signatures for an operation. The
-    /// ML-DSA-44 signature is made in JavaScript over a digest JavaScript
+    /// Signs and executes an operation with the vault's current keys
+    /// (OWNER_KEY and the ML-DSA key in use).
+    function _run(Op memory op) internal {
+        string memory pq = vault.pkBlob() == blobA ? "key-a" : "key-b";
+        (bytes memory e, bytes memory m) = _sign(pq, OWNER_KEY, vault, op, vault.nonce());
+        vault.execute(op.to, op.value, op.data, op.deadline, e, m);
+    }
+
+    /// Both signatures for an operation under the vault's current key epoch.
+    /// The ML-DSA-44 signature is made in JavaScript over a digest JavaScript
     /// computed itself, and that digest must equal the contract's.
     function _sign(string memory pqKey, uint256 ecdsaKey, QDayVault v, Op memory op, uint256 nonce_)
         internal
         returns (bytes memory ecdsaSig, bytes memory mldsaSig)
     {
-        bytes memory out = _ffiSign(pqKey, v, op, nonce_);
-        bytes32 digest = v.hashExecute(op.to, op.value, op.data, nonce_, op.deadline);
-        assertEq(bytes32(_slice(out, 0, 32)), digest, "JS digest differs from contract digest");
+        bytes32 digest;
+        (ecdsaSig, mldsaSig, digest) = _signAtWithDigest(pqKey, ecdsaKey, v, op, nonce_, v.keyEpoch());
+        assertEq(digest, v.hashExecute(op.to, op.value, op.data, nonce_, op.deadline), "JS digest differs");
+    }
+
+    /// Both signatures for an operation under an explicit key epoch, as a
+    /// client would produce them in advance.
+    function _signAt(string memory pqKey, uint256 ecdsaKey, QDayVault v, Op memory op, uint256 nonce_, uint256 epoch)
+        internal
+        returns (bytes memory ecdsaSig, bytes memory mldsaSig)
+    {
+        (ecdsaSig, mldsaSig,) = _signAtWithDigest(pqKey, ecdsaKey, v, op, nonce_, epoch);
+    }
+
+    function _signAtWithDigest(
+        string memory pqKey,
+        uint256 ecdsaKey,
+        QDayVault v,
+        Op memory op,
+        uint256 nonce_,
+        uint256 epoch
+    ) private returns (bytes memory ecdsaSig, bytes memory mldsaSig, bytes32 digest) {
+        bytes memory out = _ffiSign(pqKey, v, op, nonce_, epoch);
+        digest = bytes32(_slice(out, 0, 32));
         mldsaSig = _slice(out, 32, out.length);
-        (uint8 sv, bytes32 r, bytes32 s) = vm.sign(ecdsaKey, digest);
-        ecdsaSig = abi.encodePacked(r, s, sv);
+        ecdsaSig = _ecdsa(ecdsaKey, digest);
     }
 
-    function _jsDigest(QDayVault v, Op memory op, uint256 nonce_) internal {
-        bytes memory out = _ffiSign("key-a", v, op, nonce_);
-        assertEq(bytes32(_slice(out, 0, 32)), v.hashExecute(op.to, op.value, op.data, nonce_, op.deadline));
+    function _ecdsa(uint256 key, bytes32 digest) internal pure returns (bytes memory) {
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, digest);
+        return abi.encodePacked(r, s, v);
     }
 
-    function _ffiSign(string memory pqKey, QDayVault v, Op memory op, uint256 nonce_) internal returns (bytes memory) {
-        string[] memory cmd = new string[](10);
+    function _ffiSign(string memory pqKey, QDayVault v, Op memory op, uint256 nonce_, uint256 epoch)
+        internal
+        returns (bytes memory)
+    {
+        string[] memory cmd = new string[](11);
         cmd[0] = "node";
         cmd[1] = "cli/scripts/ffi-sign.mjs";
         cmd[2] = pqKey;
@@ -391,6 +654,7 @@ contract VaultTest is MLDSADeployer {
         cmd[7] = vm.toString(op.data);
         cmd[8] = vm.toString(nonce_);
         cmd[9] = vm.toString(op.deadline);
+        cmd[10] = vm.toString(epoch);
         return vm.ffi(cmd);
     }
 

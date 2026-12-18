@@ -62,7 +62,7 @@ cd qday-vault
 forge test -vv
 ```
 
-What the tests cover today (50 Solidity tests, 6 CLI tests):
+What the tests cover today (52 Solidity tests, 6 CLI tests):
 
 - **The Q-Day property.** With the ECDSA key known to an attacker, neither withdrawing nor rotating keys works without the vault's ML-DSA-44 key. A genuine ML-DSA-44 signature does not carry over to an operation with a changed recipient, amount, calldata, deadline, nonce, vault or chain, even when the attacker re-signs the ECDSA part.
 - **Both keys are required.** A valid ML-DSA-44 signature with the wrong ECDSA key is rejected too.

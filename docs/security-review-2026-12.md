@@ -45,3 +45,23 @@ does it before funding a vault or signing a rotation (shape (b) in
 5. Read the vault's live keys, and use a fresh vault with no token allowances.
 
 The CLI is being extended to perform these checks.
+
+## Fix verification
+
+A second review of the fixes (commits `45fb328..334e53c`) found QDV-01, -02,
+-03, -04 and -06 resolved, QDV-07 resolved for the challenge procedure, and
+QDV-05 partly resolved. It reproduced both verifier constants from source and
+confirmed that the Solidity and JavaScript digests agree, including a non-zero
+key epoch and the largest `uint256` values.
+
+Its verdict: ready to deploy to QMS Testnet for a public challenge with the
+vault's ECDSA key published, provided the key owner performs the client-side
+checks above.
+
+Follow-up changes after that review:
+
+| Item | Change |
+|---|---|
+| QDV-05 | `vaultAddress` now also reverts when the blob is already deployed with a different code hash, and documents that it is a prediction: deploy first and read the live keys before funding. |
+| Token return data (informational) | `transferToken` copies at most 32 bytes of return data, so an oversized response cannot waste gas. Tested with a 100,000-byte response and with an address that has no code. |
+| QDV-06 test gap | The rotation test now also shows that, after restoring an earlier key pair, a freshly made ECDSA signature does not make a stale ML-DSA-44 signature acceptable. |

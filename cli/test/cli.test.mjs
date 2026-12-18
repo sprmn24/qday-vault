@@ -89,3 +89,99 @@ test('blob addresses follow the factory CREATE2 rule', () => {
   assert.match(a, /^0x[0-9a-fA-F]{40}$/);
   assert.notEqual(a, b);
 });
+
+// ----------------------------------------------------------- command line
+
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, writeFileSync as writeFile, statSync, readdirSync, cpSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const QDAY = new URL('../bin/qday.mjs', import.meta.url).pathname;
+function qday(args) {
+  try {
+    return { code: 0, out: execFileSync('node', [QDAY, ...args], { encoding: 'utf8', stdio: 'pipe' }) };
+  } catch (err) {
+    return { code: err.status, out: (err.stdout ?? '') + (err.stderr ?? '') };
+  }
+}
+
+test('keygen writes a private directory with secret files only readable by the owner', () => {
+  const dir = join(mkdtempSync(join(tmpdir(), 'qday-')), 'keys');
+  assert.equal(qday(['keygen', '--out', dir]).code, 0);
+  assert.equal(statSync(dir).mode & 0o777, 0o700);
+  assert.equal(statSync(join(dir, 'mldsa.seed')).mode & 0o777, 0o600);
+  assert.equal(statSync(join(dir, 'ecdsa.key')).mode & 0o777, 0o600);
+  assert.deepEqual(readdirSync(dir).sort(), ['blob.hex', 'ecdsa.key', 'mldsa.pub', 'mldsa.seed', 'public.json']);
+  // No temporary directory is left behind.
+  assert.deepEqual(readdirSync(join(dir, '..')), ['keys']);
+});
+
+test('keygen refuses any existing path, even an empty directory', () => {
+  const parent = mkdtempSync(join(tmpdir(), 'qday-'));
+  const r = qday(['keygen', '--out', parent]);
+  assert.notEqual(r.code, 0);
+  assert.match(r.out, /already exists/);
+  assert.equal(readdirSync(parent).length, 0);
+});
+
+test('a malformed secret file is reported without its contents', () => {
+  const dir = join(mkdtempSync(join(tmpdir(), 'qday-')), 'keys');
+  assert.equal(qday(['keygen', '--out', dir]).code, 0);
+  const broken = mkdtempSync(join(tmpdir(), 'qday-'));
+  cpSync(dir, broken, { recursive: true });
+  const secret = 'deadbeef'.repeat(8) + 'Z';
+  writeFile(join(broken, 'mldsa.seed'), secret + '\n');
+  const r = qday(['check-key', '--dir', broken]);
+  assert.notEqual(r.code, 0);
+  assert.match(r.out, /mldsa\.seed .* is not 32 bytes of hex/);
+  assert.ok(!r.out.includes('deadbeef'), 'secret contents leaked into the error');
+});
+
+test('owner checks fail closed when key material is missing', () => {
+  const dir = join(mkdtempSync(join(tmpdir(), 'qday-')), 'keys');
+  assert.equal(qday(['keygen', '--out', dir]).code, 0);
+  const partial = mkdtempSync(join(tmpdir(), 'qday-'));
+  for (const f of ['mldsa.pub', 'blob.hex', 'public.json']) cpSync(join(dir, f), join(partial, f));
+  const r = qday(['check-key', '--dir', partial]);
+  assert.notEqual(r.code, 0);
+  assert.match(r.out, /mldsa\.seed not found/);
+});
+
+test('ECDSA signatures with high s, a bad v or the wrong length are refused', () => {
+  const key = new Uint8Array(32);
+  key[31] = 7;
+  const digest = keccak_256(new TextEncoder().encode('qday'));
+  const sig = ecdsa.signDigest(digest, key);
+  const n = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+  const high = Uint8Array.from(sig);
+  const s = BigInt('0x' + Buffer.from(sig.subarray(32, 64)).toString('hex'));
+  high.set(hexToBytes('0x' + (n - s).toString(16).padStart(64, '0')), 32);
+  high[64] = sig[64] === 27 ? 28 : 27;
+  assert.equal(ecdsa.recoverAddress(digest, high), ecdsa.addressFromPrivateKey(key));
+  assert.throws(() => ecdsa.verifiedSigner(digest, high), /lower half/);
+  const badV = Uint8Array.from(sig);
+  badV[64] = 1;
+  assert.throws(() => ecdsa.verifiedSigner(digest, badV), /v must be 27 or 28/);
+  assert.throws(() => ecdsa.verifiedSigner(digest, sig.subarray(0, 64)), /65 bytes/);
+  assert.equal(ecdsa.verifiedSigner(digest, sig), ecdsa.addressFromPrivateKey(key));
+});
+
+test('sign refuses to overwrite an existing --out file before contacting the node', () => {
+  const dir = join(mkdtempSync(join(tmpdir(), 'qday-')), 'keys');
+  assert.equal(qday(['keygen', '--out', dir]).code, 0);
+  const out = join(dir, 'mldsa.seed');
+  const r = qday([
+    'sign', '--vault', '0x' + '11'.repeat(20), '--rpc', 'http://127.0.0.1:9', '--dir', dir,
+    '--to', '0x' + '22'.repeat(20), '--out', out,
+  ]);
+  assert.notEqual(r.code, 0);
+  assert.match(r.out, /already exists/);
+  assert.equal(readFileSync(out, 'utf8').trim().length, 66);
+});
+
+test('sign rejects the removed --allow-key-mismatch option', () => {
+  const r = qday(['sign', '--allow-key-mismatch']);
+  assert.notEqual(r.code, 0);
+  assert.match(r.out, /Unknown option/);
+});

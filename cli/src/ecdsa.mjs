@@ -34,6 +34,19 @@ export function signDigest(digest, privateKey) {
   return out;
 }
 
+const SECP256K1_HALF_N = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0n;
+
+/**
+ * Validates a 65-byte r || s || v signature the way QDayVault does (length,
+ * low s, v in {27, 28}) and returns the signer's address.
+ */
+export function verifiedSigner(digest, signature) {
+  if (!(signature instanceof Uint8Array) || signature.length !== 65) throw new TypeError('ECDSA signature: expected 65 bytes');
+  const s = BigInt('0x' + Buffer.from(signature.subarray(32, 64)).toString('hex'));
+  if (s === 0n || s > SECP256K1_HALF_N) throw new TypeError('ECDSA signature: s must be in the lower half of the curve order');
+  return recoverAddress(digest, signature);
+}
+
 /** Address that signed `digest`, for 65-byte r || s || v signatures. */
 export function recoverAddress(digest, signature) {
   if (signature.length !== 65) throw new TypeError('signature: expected 65 bytes');

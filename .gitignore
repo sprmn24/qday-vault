@@ -10,3 +10,12 @@ node_modules/
 .env
 *.keystore
 deployments/local/
+
+# Key material written by `qday keygen`. Never commit these; see the README
+# for which files of a key directory may be published.
+mldsa.seed
+ecdsa.key
+*.seed
+keys/
+.*.tmp-*/
+*.calldata

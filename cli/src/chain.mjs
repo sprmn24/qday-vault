@@ -10,6 +10,11 @@ const utf8 = (s) => new TextEncoder().encode(s);
 export const selector = (signature) => bytesToHex(keccak_256(utf8(signature)).subarray(0, 4));
 export const EMPTY_CODEHASH = bytesToHex(keccak_256(new Uint8Array(0)));
 
+/**
+ * JSON-RPC client. The node is trusted for everything it reports: code,
+ * storage, chain ID and balances. Use a node you trust, and verify a vault
+ * independently (for example on a block explorer) before funding it.
+ */
 export class Rpc {
   constructor(url) {
     if (!/^https?:\/\//.test(url ?? '')) throw new TypeError(`rpc: expected an http(s) URL, got ${JSON.stringify(url)}`);
@@ -33,18 +38,32 @@ export class Rpc {
     return BigInt(await this.call('eth_chainId', []));
   }
 
-  async code(address) {
-    return hexToBytes(await this.call('eth_getCode', [address, 'latest']));
+  /** Fails unless the node reports the expected chain. */
+  async requireChainId(expected) {
+    const actual = await this.chainId();
+    if (actual !== BigInt(expected)) {
+      throw new Error(`rpc reports chain ID ${actual}, expected ${expected}; pass --chain-id only if that is intended`);
+    }
+    return actual;
+  }
+
+  /** A fixed block tag, so related reads see one consistent state. */
+  async pinBlock() {
+    return await this.call('eth_blockNumber', []);
+  }
+
+  async code(address, block = 'latest') {
+    return hexToBytes(await this.call('eth_getCode', [address, block]));
   }
 
   /** EXTCODEHASH semantics for an account with or without code. */
-  async codehash(address) {
-    const code = await this.code(address);
+  async codehash(address, block = 'latest') {
+    const code = await this.code(address, block);
     return code.length === 0 ? EMPTY_CODEHASH : bytesToHex(keccak_256(code));
   }
 
-  async ethCall(to, data) {
-    return hexToBytes(await this.call('eth_call', [{ to, data }, 'latest']));
+  async ethCall(to, data, block = 'latest') {
+    return hexToBytes(await this.call('eth_call', [{ to, data }, block]));
   }
 }
 
@@ -59,32 +78,36 @@ const asUint = (b) => BigInt(bytesToHex(b));
 const asAddress = (b) => toChecksumAddress(b.subarray(12));
 const asBytes32 = (b) => bytesToHex(b);
 
-/** Live state of a vault. */
-export async function readVault(rpc, vault) {
+/** Live state of a vault, read at one block. */
+export async function readVault(rpc, vault, block) {
   toAddress(vault, 'vault');
-  const get = async (sig) => readWord(await rpc.ethCall(vault, selector(sig)));
-  const [codehash, ecdsaSigner, pkBlob, pkBlobCodehash, nonce, keyEpoch, chainId, balance] = await Promise.all([
-    rpc.codehash(vault),
+  const get = async (sig) => readWord(await rpc.ethCall(vault, selector(sig), block));
+  const [code, ecdsaSigner, pkBlob, pkBlobCodehash, nonce, keyEpoch, balance] = await Promise.all([
+    rpc.code(vault, block),
     get('ecdsaSigner()').then(asAddress),
     get('pkBlob()').then(asAddress),
     get('pkBlobCodehash()').then(asBytes32),
     get('nonce()').then(asUint),
     get('keyEpoch()').then(asUint),
-    rpc.chainId(),
-    rpc.call('eth_getBalance', [vault, 'latest']).then(BigInt),
+    rpc.call('eth_getBalance', [vault, block]).then(BigInt),
   ]);
-  return { vault, codehash, ecdsaSigner, pkBlob, pkBlobCodehash, nonce, keyEpoch, chainId, balance };
+  const codehash = code.length === 0 ? EMPTY_CODEHASH : bytesToHex(keccak_256(code));
+  const [blobCode, verifierCodehash] = await Promise.all([
+    rpc.code(pkBlob, block),
+    rpc.codehash(constants.verifier, block),
+  ]);
+  return { vault, block, codehash, ecdsaSigner, pkBlob, pkBlobCodehash, nonce, keyEpoch, balance, blobCode, verifierCodehash };
 }
 
 /** factory.vaultAddress(ecdsaSigner, pkBlob, expectedPkBlobCodehash, salt) */
-export async function predictVault(rpc, factory, ecdsaSigner, pkBlob, blobCodehash, salt) {
+export async function predictVault(rpc, factory, ecdsaSigner, pkBlob, blobCodehash, salt, block = 'latest') {
   const data =
     selector('vaultAddress(address,address,bytes32,bytes32)') +
     addressWord(ecdsaSigner) +
     addressWord(pkBlob) +
     word(blobCodehash) +
     word(salt);
-  return asAddress(readWord(await rpc.ethCall(factory, data)));
+  return asAddress(readWord(await rpc.ethCall(factory, data, block)));
 }
 
 /** Address factory.registerKey deploys a blob to (CREATE2, salt keccak256(pk)). */

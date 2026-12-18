@@ -25,8 +25,22 @@ contract DeploymentTest is MLDSADeployer {
         assertEq(vm.parseJsonAddress(json, ".verifier"), PINNED_VERIFIER, "verifier pin");
         assertEq(vm.parseJsonBytes32(json, ".verifierCodehash"), address(verifier).codehash, "verifierCodehash");
         assertEq(vm.parseJsonBytes32(json, ".verifierCodehash"), PINNED_VERIFIER_CODEHASH, "verifierCodehash pin");
+        assertEq(vm.parseJsonBytes32(json, ".create2DeployerCodehash"), CREATE2_DEPLOYER.codehash, "deployer hash");
+        assertEq(vm.parseJsonBytes32(json, ".create2DeployerCodehash"), CREATE2_DEPLOYER_CODEHASH, "deployer pin");
         assertEq(vm.parseJsonAddress(json, ".factory"), address(factory), "factory");
+        assertEq(vm.parseJsonBytes32(json, ".factoryCodehash"), address(factory).codehash, "factoryCodehash");
         assertEq(vm.parseJsonBytes32(json, ".vaultCodehash"), keccak256(type(QDayVault).runtimeCode), "vaultCodehash");
+    }
+
+    /// A CREATE2 deployer with different code at the standard address is refused.
+    function test_refusesNonstandardDeployer() public {
+        vm.etch(CREATE2_DEPLOYER, hex"00");
+        vm.expectRevert(bytes("standard CREATE2 deployer missing"));
+        this.externalDeployCore();
+    }
+
+    function externalDeployCore() external {
+        deployCore();
     }
 
     /// Every vault has the same runtime code, whatever its keys, so a client

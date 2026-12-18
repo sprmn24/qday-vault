@@ -14,6 +14,11 @@ abstract contract CoreDeployer is CommonBase {
     /// Standard CREATE2 deployer, present on QMS Testnet, anvil and most EVM chains.
     address internal constant CREATE2_DEPLOYER = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
 
+    /// Runtime code hash of the standard CREATE2 deployer. Deploying through a
+    /// different contract at that address could return addresses without code.
+    bytes32 internal constant CREATE2_DEPLOYER_CODEHASH =
+        0x2fa86add0aed31f33a762c9d88e807c475bd51d0f52bd0955754b2608f7e4989;
+
     /// Must match the helper code hash pinned inside MLDSA44Verifier.
     bytes32 internal constant F1600_CODEHASH = 0x4afb4435879cdf8e50474c7aab2bc3a679caed432550ad6dba64f509309a817b;
 
@@ -42,11 +47,15 @@ abstract contract CoreDeployer is CommonBase {
 
     /// Deploys whatever is missing and returns the addresses. Idempotent.
     function deployCore() internal returns (MLDSA44Verifier verifier, QDayVaultFactory factory) {
-        require(CREATE2_DEPLOYER.code.length != 0, "CREATE2 deployer missing on this chain");
+        require(CREATE2_DEPLOYER.codehash == CREATE2_DEPLOYER_CODEHASH, "standard CREATE2 deployer missing");
         address helper = _deployViaCreate2Deployer(helperInitCode());
         require(helper.codehash == F1600_CODEHASH, "deployed helper code hash mismatch");
         verifier = MLDSA44Verifier(_deployViaCreate2Deployer(verifierInitCode(helper)));
         factory = QDayVaultFactory(_deployViaCreate2Deployer(factoryInitCode()));
+        // Holds for a fresh deployment and for one found already in place.
+        require(
+            address(factory).codehash == keccak256(type(QDayVaultFactory).runtimeCode), "factory code hash mismatch"
+        );
     }
 
     function _deployViaCreate2Deployer(bytes memory initCode) internal returns (address at) {

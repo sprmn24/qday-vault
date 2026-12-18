@@ -21,6 +21,16 @@ contract DeployCore is Script, CoreDeployer {
         require(address(verifier) == PINNED_VERIFIER, "verifier address differs from pin");
         require(address(verifier).codehash == PINNED_VERIFIER_CODEHASH, "verifier code hash differs from pin");
 
+        // The CLI trusts cli/src/constants.json; refuse a deployment it would reject.
+        string memory json = vm.readFile("cli/src/constants.json");
+        require(
+            address(factory) == vm.parseJsonAddress(json, ".factory"), "factory address differs from constants.json"
+        );
+        require(
+            address(factory).codehash == vm.parseJsonBytes32(json, ".factoryCodehash"),
+            "factory code hash differs from constants.json"
+        );
+
         console.log("chain id:  ", block.chainid);
         console.log("verifier:  ", address(verifier));
         console.log("factory:   ", address(factory));

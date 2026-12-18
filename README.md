@@ -39,6 +39,37 @@ The ML-DSA-44 verifier is deployed through the standard CREATE2 deployer (`0x4e5
 | [`QDayVault`](src/QDayVault.sol) | Holds funds; runs an operation only when both signatures are valid |
 | [`QDayVaultFactory`](src/QDayVaultFactory.sol) | Registers prepared ML-DSA-44 keys and creates vaults at deterministic addresses |
 
+## CLI
+
+`cli/bin/qday.mjs` (Node.js 22+, Python 3 for the verifier's `prepare` tool) does everything that has to happen on the key owner's machine. It never needs a funded key: transactions are sent with your own wallet tooling, for example `cast send`.
+
+| Command | What it does |
+|---|---|
+| `qday keygen --out DIR` | Creates an ML-DSA-44 key from a private random seed and a fresh ECDSA key, checks the key, prepares the on-chain blob and prints the next commands |
+| `qday check-key --dir DIR` | Checks a key: it re-derives from its seed, passes the centred-lift floor, and its blob equals `prepare(pk)` |
+| `qday check-key --public-key FILE --blob-address ADDR --rpc URL` | The same check for anyone without the seed, including a byte-for-byte comparison with the deployed blob |
+| `qday check-vault --vault ADDR --rpc URL [--dir DIR]` | Confirms the address runs the genuine vault code, the pinned verifier is in place, the key blob is intact and, with a key, that the vault uses exactly that key |
+| `qday sign --vault ADDR --rpc URL --dir DIR --to ADDR --value-ether N` | Signs an operation with both keys and prints the `execute` calldata; refuses unless the keys are the vault's |
+
+Key checks follow the verifier's [SAFETY.md](https://github.com/fireblocks-labs/evm-ml-dsa-verifier/blob/main/docs/SAFETY.md), section 3.1: the public key must re-derive from its KeyGen seed (the complete criterion: no seed produces a degenerate key), and the centred-lift floor is applied as well, since it is the check a third party can run without the seed.
+
+## Deployment
+
+The verifier and the factory are deployed through the standard CREATE2 deployer, so they have the same address on every chain that has it:
+
+| Contract | Address |
+|---|---|
+| ML-DSA-44 verifier | `0x4AA4395406c2e388d28a65e9F9A88E8D08786D59` |
+| QDayVaultFactory | `0xb21681700121d9Eb2c0eeC36430AC9620D149Bab` |
+
+Every vault has the same runtime code, so `qday check-vault` recognises a genuine vault by its code hash alone. The addresses and hashes live in [`cli/src/constants.json`](cli/src/constants.json) and the tests reproduce each one from source.
+
+```bash
+forge script script/DeployCore.s.sol --rpc-url <url> --account <name> --broadcast
+```
+
+`script/e2e-local.sh` runs the whole flow on a local chain: deploy, generate keys, register the key, create and fund a vault, withdraw with both signatures, and attempt a withdrawal with the ECDSA key alone, which must fail with `BadMldsaSignature`. CI runs it on every push.
+
 ## Q-Day Challenge (planned)
 
 A vault on QMS Testnet whose ECDSA private key is published. It simulates the day a quantum computer breaks ECDSA. If you can withdraw the funds with the ECDSA key alone, they are yours.
@@ -47,7 +78,7 @@ A vault on QMS Testnet whose ECDSA private key is published. It simulates the da
 
 - [x] ML-DSA-44 verifier integrated, NIST ACVP vectors passing
 - [x] Vault and factory contracts with tests
-- [ ] CLI: key generation, key validation, signing, submission
+- [x] CLI: key generation, key validation, vault checks, signing
 - [ ] Deployed and verified on QMS Testnet
 - [ ] Q-Day Challenge vault
 - [ ] Session keys for AI agents, granted and revoked with the post-quantum key
@@ -62,7 +93,7 @@ cd qday-vault
 forge test -vv
 ```
 
-What the tests cover today (52 Solidity tests, 6 CLI tests):
+What the tests cover today (54 Solidity tests, 15 CLI tests, and the end-to-end run):
 
 - **The Q-Day property.** With the ECDSA key known to an attacker, neither withdrawing nor rotating keys works without the vault's ML-DSA-44 key. A genuine ML-DSA-44 signature does not carry over to an operation with a changed recipient, amount, calldata, deadline, nonce, vault or chain, even when the attacker re-signs the ECDSA part.
 - **Both keys are required.** A valid ML-DSA-44 signature with the wrong ECDSA key is rejected too.
@@ -71,7 +102,9 @@ What the tests cover today (52 Solidity tests, 6 CLI tests):
 - **Execution.** Native transfers, checked token transfers (including tokens that return `false` or nothing), relayed submission, failed calls that keep the nonce and can be retried, and reentrancy.
 - **Key rotation**, only through a two-key operation, after which old keys and operations signed in advance stop working.
 - **Factory.** Deterministic addresses, idempotent key registration and vault creation, and mismatched registrations that cannot be confused with genuine ones.
-- **Interop.** Operation digests are computed by the CLI code in JavaScript and must equal the contract's; the CLI also checks a digest computed independently with `cast`, and rejects malformed input.
+- **Interop.** Operation digests are computed by the CLI code in JavaScript and must equal the contract's. Digests, ECDSA signatures and `execute` calldata are also checked against values computed independently with `cast`, and malformed input is rejected.
+- **Deployment.** Every address and code hash the CLI relies on is reproduced from source, and every vault is shown to have the same code.
+- **Key checks.** The degenerate keys named in the verifier's safety notes are refused, KeyGen keys pass, and `prepare(pk)` reproduces the committed blobs.
 
 Gas (execution only, measured in the tests; a transaction adds the base cost and calldata): one `execute` with a native transfer and both signatures verified is about 1.30M; registering a key is about 4.21M, once per key.
 

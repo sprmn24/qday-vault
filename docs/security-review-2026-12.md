@@ -44,7 +44,7 @@ does it before funding a vault or signing a rotation (shape (b) in
 4. Check that the verifier at the pinned address has the pinned code hash.
 5. Read the vault's live keys, and use a fresh vault with no token allowances.
 
-The CLI is being extended to perform these checks.
+`qday keygen`, `qday check-key` and `qday check-vault` perform these checks; see the README. Token allowances (item 5) cannot be read generically on-chain, so `check-vault` prints a reminder.
 
 ## Fix verification
 

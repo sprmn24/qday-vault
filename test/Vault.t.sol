@@ -28,6 +28,15 @@ contract FalseToken {
     }
 }
 
+/// Returns far more data than a bool.
+contract OversizedReturnToken {
+    fallback() external {
+        assembly {
+            return(0, 100000)
+        }
+    }
+}
+
 /// Pre-standard token that returns nothing.
 contract NoReturnToken {
     mapping(address => uint256) public balanceOf;
@@ -213,6 +222,26 @@ contract VaultTest is MLDSADeployer {
         );
         vault.execute(op.to, op.value, op.data, op.deadline, e, m);
         assertEq(vault.nonce(), 0);
+    }
+
+    function test_transferTokenRejectsOversizedReturn() public {
+        OversizedReturnToken token = new OversizedReturnToken();
+        Op memory op = _op(address(vault), 0, abi.encodeCall(QDayVault.transferToken, (address(token), recipient, 1)));
+        (bytes memory e, bytes memory m) = _sign("key-a", OWNER_KEY, vault, op, 0);
+        vm.expectRevert(
+            abi.encodeWithSelector(QDayVault.CallFailed.selector, abi.encodeWithSelector(QDayVault.TokenTransferFailed.selector))
+        );
+        vault.execute(op.to, op.value, op.data, op.deadline, e, m);
+    }
+
+    function test_transferTokenRejectsAddressWithoutCode() public {
+        Op memory op =
+            _op(address(vault), 0, abi.encodeCall(QDayVault.transferToken, (makeAddr("no-code"), recipient, 1)));
+        (bytes memory e, bytes memory m) = _sign("key-a", OWNER_KEY, vault, op, 0);
+        vm.expectRevert(
+            abi.encodeWithSelector(QDayVault.CallFailed.selector, abi.encodeWithSelector(QDayVault.TokenTransferFailed.selector))
+        );
+        vault.execute(op.to, op.value, op.data, op.deadline, e, m);
     }
 
     /// Documented behaviour: a raw call to such a token succeeds at the EVM
@@ -493,6 +522,12 @@ contract VaultTest is MLDSADeployer {
 
         vm.expectRevert(QDayVault.BadEcdsaSignature.selector);
         vault.execute(later.to, later.value, later.data, later.deadline, e, m);
+
+        // With the ECDSA key known, a fresh ECDSA signature for the current
+        // epoch does not make the stale ML-DSA-44 signature acceptable.
+        bytes32 current = vault.hashExecute(later.to, later.value, later.data, 2, later.deadline);
+        vm.expectRevert(QDayVault.BadMldsaSignature.selector);
+        vault.execute(later.to, later.value, later.data, later.deadline, _ecdsa(OWNER_KEY, current), m);
     }
 
     // --------------------------------------------------------------- factory
@@ -512,6 +547,11 @@ contract VaultTest is MLDSADeployer {
         factory.vaultAddress(address(0), blobA, hashA, bytes32("x"));
         vm.expectRevert(QDayVaultFactory.InvalidKeyBlob.selector);
         factory.vaultAddress(owner, blobA, bytes32(0), bytes32("x"));
+        // A deployed blob with a different code hash can never be used.
+        vm.expectRevert(QDayVaultFactory.InvalidKeyBlob.selector);
+        factory.vaultAddress(owner, blobA, hashB, bytes32("x"));
+        // An undeployed blob still gets a prediction.
+        factory.vaultAddress(owner, makeAddr("future-blob"), hashA, bytes32("x"));
     }
 
     function test_createVaultIsIdempotent() public {

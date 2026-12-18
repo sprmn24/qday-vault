@@ -79,8 +79,12 @@ contract QDayVaultFactory {
     }
 
     /// @notice Address `createVault` deploys to for the same arguments.
-    ///         Reverts for arguments a vault can never be created with, so
-    ///         nobody prefunds an address that can never hold code.
+    ///         Reverts for arguments a vault can never be created with, as far
+    ///         as can be told now: a zero signer, an empty or zero hash, or a
+    ///         blob that is already deployed with a different code hash.
+    /// @dev    This is a prediction, not a promise. If the blob is not yet
+    ///         deployed, creation can still fail later. Deploy first and read
+    ///         the vault's live keys before sending funds to it.
     function vaultAddress(address ecdsaSigner, address pkBlob, bytes32 expectedPkBlobCodehash, bytes32 salt)
         public
         view
@@ -88,6 +92,7 @@ contract QDayVaultFactory {
     {
         if (ecdsaSigner == address(0)) revert InvalidSigner();
         if (expectedPkBlobCodehash == bytes32(0) || expectedPkBlobCodehash == keccak256("")) revert InvalidKeyBlob();
+        if (pkBlob.code.length != 0 && pkBlob.codehash != expectedPkBlobCodehash) revert InvalidKeyBlob();
         bytes memory initCode = abi.encodePacked(
             type(QDayVault).creationCode, abi.encode(ecdsaSigner, pkBlob, expectedPkBlobCodehash)
         );

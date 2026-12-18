@@ -183,8 +183,18 @@ contract QDayVault {
     ///         Callable only through `execute`. Accepts tokens that return
     ///         nothing (pre-standard) as well as tokens that return `true`.
     function transferToken(address token, address to, uint256 amount) external onlySelf {
-        (bool ok, bytes memory ret) = token.call(abi.encodeWithSelector(0xa9059cbb, to, amount));
-        if (!ok || token.code.length == 0 || (ret.length != 0 && (ret.length != 32 || abi.decode(ret, (uint256)) != 1))) {
+        bytes memory callData = abi.encodeWithSelector(0xa9059cbb, to, amount);
+        bool ok;
+        uint256 size;
+        uint256 word;
+        // Copy at most one word of return data, so an oversized response
+        // cannot make the vault spend gas copying it.
+        assembly ("memory-safe") {
+            ok := call(gas(), token, 0, add(callData, 32), mload(callData), 0, 32)
+            size := returndatasize()
+            word := mload(0)
+        }
+        if (!ok || token.code.length == 0 || (size != 0 && (size != 32 || word != 1))) {
             revert TokenTransferFailed();
         }
     }

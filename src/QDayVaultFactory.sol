@@ -93,9 +93,8 @@ contract QDayVaultFactory {
         if (ecdsaSigner == address(0)) revert InvalidSigner();
         if (expectedPkBlobCodehash == bytes32(0) || expectedPkBlobCodehash == keccak256("")) revert InvalidKeyBlob();
         if (pkBlob.code.length != 0 && pkBlob.codehash != expectedPkBlobCodehash) revert InvalidKeyBlob();
-        bytes memory initCode = abi.encodePacked(
-            type(QDayVault).creationCode, abi.encode(ecdsaSigner, pkBlob, expectedPkBlobCodehash)
-        );
+        bytes memory initCode =
+            abi.encodePacked(type(QDayVault).creationCode, abi.encode(ecdsaSigner, pkBlob, expectedPkBlobCodehash));
         return _predict(salt, keccak256(initCode));
     }
 

@@ -2,6 +2,7 @@
 pragma solidity 0.8.30;
 
 import {IMLDSAVerifier} from "mldsa/IMLDSAVerifier.sol";
+import {PINNED_VERIFIER, PINNED_VERIFIER_CODEHASH} from "./Pins.sol";
 
 /// @title QDayVault
 /// @notice A vault that moves funds only when two signatures over the same
@@ -17,16 +18,16 @@ import {IMLDSAVerifier} from "mldsa/IMLDSAVerifier.sol";
 ///         (0x4e59b44847b379578588920ca78fbf26c0b4956c), so the same bytes
 ///         land at the same address on every chain that has that deployer,
 ///         and anyone can reproduce the deployment and the hash from source.
-///         `test/Deployment.t.sol` checks both constants against a real
-///         deployment.
+///         The values live in `Pins.sol`; the tests reproduce them from
+///         source.
 contract QDayVault {
     // ---------------------------------------------------------------- verifier
 
     /// @notice Address of the pinned ML-DSA-44 verifier.
-    IMLDSAVerifier public constant VERIFIER = IMLDSAVerifier(0x4AA4395406c2e388d28a65e9F9A88E8D08786D59);
+    IMLDSAVerifier public constant VERIFIER = IMLDSAVerifier(PINNED_VERIFIER);
 
     /// @notice Runtime code hash of the pinned verifier.
-    bytes32 public constant VERIFIER_CODEHASH = 0xe77847bca21e43821e2d1b0d89917aff52c36a13bfa91f16032a9d472ee3da8b;
+    bytes32 public constant VERIFIER_CODEHASH = PINNED_VERIFIER_CODEHASH;
 
     // ------------------------------------------------------------------ EIP-712
 
@@ -36,9 +37,8 @@ contract QDayVault {
     bytes32 private constant VERSION_HASH = keccak256("1");
 
     /// @notice Type of the operation both keys sign.
-    bytes32 public constant EXECUTE_TYPEHASH = keccak256(
-        "Execute(address to,uint256 value,bytes data,uint256 nonce,uint256 deadline,uint256 keyEpoch)"
-    );
+    bytes32 public constant EXECUTE_TYPEHASH =
+        keccak256("Execute(address to,uint256 value,bytes data,uint256 nonce,uint256 deadline,uint256 keyEpoch)");
 
     // ---------------------------------------------------------------- constants
 
@@ -74,7 +74,9 @@ contract QDayVault {
     // ------------------------------------------------------------------- events
 
     event Executed(uint256 indexed nonce, address indexed to, uint256 value, bytes32 dataHash);
-    event KeysSet(uint256 indexed keyEpoch, address indexed ecdsaSigner, address indexed pkBlob, bytes32 pkBlobCodehash);
+    event KeysSet(
+        uint256 indexed keyEpoch, address indexed ecdsaSigner, address indexed pkBlob, bytes32 pkBlobCodehash
+    );
     event Received(address indexed from, uint256 amount);
 
     // ------------------------------------------------------------------- errors
@@ -169,10 +171,7 @@ contract QDayVault {
     /// @notice Replace both keys. Callable only through `execute`, so the
     ///         current ECDSA and ML-DSA-44 keys must both sign the rotation,
     ///         including the code hash of the new key blob.
-    function rotateKeys(address newEcdsaSigner, address newPkBlob, bytes32 expectedPkBlobCodehash)
-        external
-        onlySelf
-    {
+    function rotateKeys(address newEcdsaSigner, address newPkBlob, bytes32 expectedPkBlobCodehash) external onlySelf {
         unchecked {
             ++keyEpoch;
         }

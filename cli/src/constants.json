@@ -1,0 +1,7 @@
+{
+  "create2Deployer": "0x4e59b44847b379578588920cA78FbF26c0B4956C",
+  "verifier": "0x4AA4395406c2e388d28a65e9F9A88E8D08786D59",
+  "verifierCodehash": "0xe77847bca21e43821e2d1b0d89917aff52c36a13bfa91f16032a9d472ee3da8b",
+  "factory": "0xb21681700121d9Eb2c0eeC36430AC9620D149Bab",
+  "vaultCodehash": "0x34ae2d8668c7c14df49acdd802fde6adab4d75387d24a402ab8c4e44abdb08bd"
+}

@@ -52,7 +52,7 @@ contract NoReturnToken {
 }
 
 contract Reverter {
-    fallback() external payable {
+    fallback() external {
         revert("nope");
     }
 }
@@ -64,14 +64,14 @@ contract Toggle {
         open = v;
     }
 
-    fallback() external payable {
+    fallback() external {
         require(open, "closed");
     }
 }
 
 /// Tries to re-enter the vault while it is executing an operation.
 contract Reenterer {
-    fallback() external payable {
+    fallback() external {
         QDayVault(payable(msg.sender)).execute(address(this), 0, "", type(uint256).max, "", "");
     }
 }
@@ -111,8 +111,8 @@ contract VaultTest is MLDSADeployer {
     address internal recipient;
 
     function setUp() public {
-        verifier = deployVerifier();
-        factory = new QDayVaultFactory();
+        deployVerifier();
+        (verifier, factory) = deployCore();
 
         string memory json = vm.readFile("test/fixtures/mldsa44.json");
         publicKeyA = vm.parseJsonBytes(json, ".publicKeyA");
@@ -218,7 +218,9 @@ contract VaultTest is MLDSADeployer {
         Op memory op = _op(address(vault), 0, abi.encodeCall(QDayVault.transferToken, (address(token), recipient, 1)));
         (bytes memory e, bytes memory m) = _sign("key-a", OWNER_KEY, vault, op, 0);
         vm.expectRevert(
-            abi.encodeWithSelector(QDayVault.CallFailed.selector, abi.encodeWithSelector(QDayVault.TokenTransferFailed.selector))
+            abi.encodeWithSelector(
+                QDayVault.CallFailed.selector, abi.encodeWithSelector(QDayVault.TokenTransferFailed.selector)
+            )
         );
         vault.execute(op.to, op.value, op.data, op.deadline, e, m);
         assertEq(vault.nonce(), 0);
@@ -229,7 +231,9 @@ contract VaultTest is MLDSADeployer {
         Op memory op = _op(address(vault), 0, abi.encodeCall(QDayVault.transferToken, (address(token), recipient, 1)));
         (bytes memory e, bytes memory m) = _sign("key-a", OWNER_KEY, vault, op, 0);
         vm.expectRevert(
-            abi.encodeWithSelector(QDayVault.CallFailed.selector, abi.encodeWithSelector(QDayVault.TokenTransferFailed.selector))
+            abi.encodeWithSelector(
+                QDayVault.CallFailed.selector, abi.encodeWithSelector(QDayVault.TokenTransferFailed.selector)
+            )
         );
         vault.execute(op.to, op.value, op.data, op.deadline, e, m);
     }
@@ -239,7 +243,9 @@ contract VaultTest is MLDSADeployer {
             _op(address(vault), 0, abi.encodeCall(QDayVault.transferToken, (makeAddr("no-code"), recipient, 1)));
         (bytes memory e, bytes memory m) = _sign("key-a", OWNER_KEY, vault, op, 0);
         vm.expectRevert(
-            abi.encodeWithSelector(QDayVault.CallFailed.selector, abi.encodeWithSelector(QDayVault.TokenTransferFailed.selector))
+            abi.encodeWithSelector(
+                QDayVault.CallFailed.selector, abi.encodeWithSelector(QDayVault.TokenTransferFailed.selector)
+            )
         );
         vault.execute(op.to, op.value, op.data, op.deadline, e, m);
     }
@@ -438,7 +444,9 @@ contract VaultTest is MLDSADeployer {
         Op memory op = _op(address(vault), 0, abi.encodeCall(QDayVault.rotateKeys, (owner, blobB, hashA)));
         (bytes memory e, bytes memory m) = _sign("key-a", OWNER_KEY, vault, op, 0);
         vm.expectRevert(
-            abi.encodeWithSelector(QDayVault.CallFailed.selector, abi.encodeWithSelector(QDayVault.InvalidKeyBlob.selector))
+            abi.encodeWithSelector(
+                QDayVault.CallFailed.selector, abi.encodeWithSelector(QDayVault.InvalidKeyBlob.selector)
+            )
         );
         vault.execute(op.to, op.value, op.data, op.deadline, e, m);
         assertEq(vault.pkBlob(), blobA);
@@ -511,7 +519,11 @@ contract VaultTest is MLDSADeployer {
 
         _run(_op(address(vault), 0, abi.encodeCall(QDayVault.rotateKeys, (owner, blobB, hashB))));
         (bytes memory e2, bytes memory m2) = _sign(
-            "key-b", OWNER_KEY, vault, _op(address(vault), 0, abi.encodeCall(QDayVault.rotateKeys, (owner, blobA, hashA))), 1
+            "key-b",
+            OWNER_KEY,
+            vault,
+            _op(address(vault), 0, abi.encodeCall(QDayVault.rotateKeys, (owner, blobA, hashA))),
+            1
         );
         vault.execute(
             address(vault), 0, abi.encodeCall(QDayVault.rotateKeys, (owner, blobA, hashA)), later.deadline, e2, m2
@@ -616,9 +628,13 @@ contract VaultTest is MLDSADeployer {
     // ------------------------------------------------------------------ fuzz
 
     /// forge-config: default.fuzz.runs = 24
-    function testFuzz_jsDigestMatchesContract(address to, uint256 value, bytes calldata data, uint256 nonce_, uint256 deadline)
-        public
-    {
+    function testFuzz_jsDigestMatchesContract(
+        address to,
+        uint256 value,
+        bytes calldata data,
+        uint256 nonce_,
+        uint256 deadline
+    ) public {
         vm.assume(data.length < 512);
         Op memory op = Op(to, value, data, deadline);
         bytes memory out = _ffiSign("key-a", vault, op, nonce_, vault.keyEpoch());

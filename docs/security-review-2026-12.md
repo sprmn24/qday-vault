@@ -65,3 +65,22 @@ Follow-up changes after that review:
 | QDV-05 | `vaultAddress` now also reverts when the blob is already deployed with a different code hash, and documents that it is a prediction: deploy first and read the live keys before funding. |
 | Token return data (informational) | `transferToken` copies at most 32 bytes of return data, so an oversized response cannot waste gas. Tested with a 100,000-byte response and with an address that has no code. |
 | QDV-06 test gap | The rotation test now also shows that, after restoring an earlier key pair, a freshly made ECDSA signature does not make a stale ML-DSA-44 signature acceptable. |
+
+## CLI review
+
+A separate review of the CLI, deploy script and end-to-end script (commits
+`11f2b01..9d1e608`) found eleven issues, none in the contracts. All are fixed:
+
+| ID | Severity | Finding | Resolution |
+|---|---|---|---|
+| CLI-01 | High | A malformed secret file was echoed in the error message | Secret files have their own parser; errors name the file, never the contents. Tested. |
+| CLI-02 | High | Suggested shell commands interpolated unquoted paths | Every path in a suggested command is shell-quoted. |
+| CLI-03 | High | One unverified node controlled the checks and the signing domain | The expected chain ID is required (19480 by default) and all state is read at one block. The remaining trust in the node is documented. |
+| CLI-04 | Medium | Owner checks could pass with key material missing | Owner mode fails when any key file is missing; public mode reports skipped checks as SKIP; the vault's blob is compared with `prepare(pk)` byte for byte. Tested. |
+| CLI-05 | Medium | Key generation could leave a partial directory | Keys are written to a private temporary directory and moved into place in one step; any existing path, even an empty directory, is refused. Tested. |
+| CLI-06 | Medium | `sign --out` could overwrite key files | Output files are created exclusively with mode 0600. Tested. |
+| CLI-07 | Medium | `--allow-key-mismatch` could release a usable ML-DSA-44 signature | The option is removed; the end-to-end attack calldata is built by a separate test harness. Tested. |
+| CLI-08 | Medium | External ECDSA signing used a moving deadline and accepted high `s` | A typed-data flow with a fixed `--deadline`; external signatures are fully validated before any ML-DSA-44 signature is made. Tested end to end with `cast` as the wallet. |
+| CLI-09 | Medium | Publishing challenge files could include the seed | `.gitignore` excludes key files; the README lists which files may be published. |
+| CLI-10 | Medium | The deploy script did not check the factory | The CREATE2 deployer's code and the factory's address and code are checked, also for an existing deployment. Tested. |
+| CLI-11 | Low | The end-to-end script could talk to a node already on its port | It refuses an occupied port, binds to loopback, and fails if the local node does not start. |

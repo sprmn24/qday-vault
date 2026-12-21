@@ -35,9 +35,9 @@ can create a vault without the command line.
 - A mainnet readiness list. The verifier is unaudited, so an external audit
   comes before any real funds.
 
-**Done when** 20 vaults have been created by other people, 2 other projects
-use the vault or the verifier on QMS Testnet, and the readiness list is
-published.
+**Done when** at least 10 vaults have been created by other people, at least
+one other project uses the vault or the verifier on QMS Testnet, and the
+readiness list is published.
 
 ## How progress is measured
 

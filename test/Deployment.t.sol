@@ -21,6 +21,9 @@ contract DeploymentTest is MLDSADeployer {
         (MLDSA44Verifier verifier, QDayVaultFactory factory) = deployVerifierAndFactory();
 
         assertEq(vm.parseJsonAddress(json, ".create2Deployer"), CREATE2_DEPLOYER, "create2Deployer");
+        address helper = create2Address(helperInitCode());
+        assertEq(vm.parseJsonAddress(json, ".keccakHelper"), helper, "keccakHelper");
+        assertEq(vm.parseJsonBytes32(json, ".keccakHelperCodehash"), helper.codehash, "keccakHelperCodehash");
         assertEq(vm.parseJsonAddress(json, ".verifier"), address(verifier), "verifier");
         assertEq(vm.parseJsonAddress(json, ".verifier"), PINNED_VERIFIER, "verifier pin");
         assertEq(vm.parseJsonBytes32(json, ".verifierCodehash"), address(verifier).codehash, "verifierCodehash");

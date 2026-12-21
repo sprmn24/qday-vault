@@ -127,6 +127,7 @@ test('blob addresses follow the factory CREATE2 rule', () => {
 // ----------------------------------------------------------- command line
 
 import { execFileSync } from 'node:child_process';
+import { createServer } from 'node:http';
 import { mkdtempSync, rmSync, writeFileSync as writeFile, statSync, readdirSync, cpSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -264,6 +265,73 @@ test('sign rejects the removed --allow-key-mismatch option', () => {
   const r = qday(['sign', '--allow-key-mismatch']);
   assert.notEqual(r.code, 0);
   assert.match(r.out, /Unknown option/);
+});
+
+test('a command refuses options it does not use', () => {
+  const vault = ['--vault', '0x6276BC8DfCBF346771A86241d3A83B6c5C104D44', '--rpc', 'http://127.0.0.1:9'];
+  for (const args of [
+    ['sign', ...vault, '--salt', '0x' + '11'.repeat(32)],
+    ['check-vault', ...vault, '--key-epoch', '0'],
+    ['check-vault', ...vault, '--nonce', '0'],
+    ['check-deployment', ...vault],
+    ['check-key', '--dir', 'x', '--ecdsa-address', '0x6276BC8DfCBF346771A86241d3A83B6c5C104D44'],
+    ['keygen', '--dir', 'x'],
+  ]) {
+    const r = qday(args);
+    assert.notEqual(r.code, 0, args.join(' '));
+    assert.match(r.out, /Unknown option/, args.join(' '));
+  }
+});
+
+/** Runs `use(url)` against a local HTTP server. */
+async function withServer(handler, use) {
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (d) => (body += d));
+    req.on('end', () => handler(res, body && JSON.parse(body)));
+  });
+  await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
+  try {
+    await use(`http://127.0.0.1:${server.address().port}`);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+}
+const reply = (res, id, result) => res.end(JSON.stringify({ jsonrpc: '2.0', id, result }));
+
+test('a node that redirects is refused', async () => {
+  let reached = false;
+  await withServer(
+    (res, req) => ((reached = true), reply(res, req.id, '0x1')),
+    (target) =>
+      withServer(
+        (res) => res.writeHead(307, { location: target }).end(),
+        async (url) => await assert.rejects(new Rpc(url).chainId()),
+      ),
+  );
+  assert.equal(reached, false);
+});
+
+test('reads at a pinned block name it by hash and never fall back to another block', async () => {
+  const hash = '0x' + 'ab'.repeat(32);
+  const seen = [];
+  await withServer(
+    (res, { id, method, params }) => {
+      if (method === 'eth_getBlockByNumber') return reply(res, id, { number: '0x10', hash });
+      seen.push(params.at(-1));
+      if (seen.length === 1) return reply(res, id, '0x00');
+      res.end(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32000, message: 'header not found' } }));
+    },
+    async (url) => {
+      const rpc = new Rpc(url);
+      const block = await rpc.pinBlock();
+      assert.equal(block.number, 16n);
+      await rpc.code('0x' + '11'.repeat(20), block);
+      await assert.rejects(rpc.code('0x' + '11'.repeat(20), block), /header not found .*EIP-1898/);
+    },
+  );
+  assert.deepEqual(seen, Array(2).fill({ blockHash: hash, requireCanonical: true }));
 });
 
 test('check-vault and sign validate new options before contacting the node', () => {

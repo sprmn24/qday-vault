@@ -12,8 +12,9 @@ evm_version = "osaka"
 optimizer = true
 optimizer_runs = 10000
 via_ir = true
-# Tests sign with the CLI code (node) through vm.ffi.
-ffi = true
+# The tests sign with the CLI code (node) through vm.ffi: run `forge test --ffi`.
+# It stays off by default, so deployment never runs with it.
+ffi = false
 # Remappings are part of every contract's metadata, and so of its code hash.
 # They are declared explicitly and auto-detection is off, so the pinned
 # addresses and code hashes do not depend on forge's heuristics.

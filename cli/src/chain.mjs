@@ -40,6 +40,8 @@ export class Rpc {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: ++this.id, method, params }),
+      // The URL was checked above; a redirect could leave for one that was not.
+      redirect: 'error',
     });
     if (!res.ok) throw new Error(`rpc ${method}: HTTP ${res.status}`);
     const body = await res.json();
@@ -60,23 +62,39 @@ export class Rpc {
     return actual;
   }
 
-  /** A fixed block tag, so related reads see one consistent state. */
+  /**
+   * The latest block, identified by its hash (EIP-1898), so related reads see
+   * one state. A height alone could name different blocks during a
+   * reorganisation, or on different servers behind one URL.
+   */
   async pinBlock() {
-    return await this.call('eth_blockNumber', []);
+    const head = await this.call('eth_getBlockByNumber', ['latest', false]);
+    if (!/^0x[0-9a-fA-F]{64}$/.test(head?.hash ?? '')) throw new Error('rpc: the latest block has no hash');
+    return { number: BigInt(head.number), tag: { blockHash: head.hash, requireCanonical: true } };
   }
 
-  async code(address, block = 'latest') {
-    return hexToBytes(await this.call('eth_getCode', [address, block]));
+  /** A state read, at a pinned block or at the latest one. */
+  async read(method, params, block) {
+    if (!block) return await this.call(method, [...params, 'latest']);
+    try {
+      return await this.call(method, [...params, block.tag]);
+    } catch (err) {
+      throw new Error(`${err.message} (reading at block ${block.number} by hash; run the command again, or use a node that supports EIP-1898)`);
+    }
+  }
+
+  async code(address, block) {
+    return hexToBytes(await this.read('eth_getCode', [address], block));
   }
 
   /** EXTCODEHASH semantics for an account with or without code. */
-  async codehash(address, block = 'latest') {
+  async codehash(address, block) {
     const code = await this.code(address, block);
     return code.length === 0 ? EMPTY_CODEHASH : bytesToHex(keccak_256(code));
   }
 
-  async ethCall(to, data, block = 'latest') {
-    return hexToBytes(await this.call('eth_call', [{ to, data }, block]));
+  async ethCall(to, data, block) {
+    return hexToBytes(await this.read('eth_call', [{ to, data }], block));
   }
 }
 
@@ -91,7 +109,7 @@ const asUint = (b) => BigInt(bytesToHex(b));
 const asAddress = (b) => toChecksumAddress(b.subarray(12));
 const asBytes32 = (b) => bytesToHex(b);
 
-/** Live state of a vault, read at one block. */
+/** Live state of a vault, read at one block from pinBlock(). */
 export async function readVault(rpc, vault, block) {
   toAddress(vault, 'vault');
   const get = async (sig) => readWord(await rpc.ethCall(vault, selector(sig), block));
@@ -102,7 +120,7 @@ export async function readVault(rpc, vault, block) {
     get('pkBlobCodehash()').then(asBytes32),
     get('nonce()').then(asUint),
     get('keyEpoch()').then(asUint),
-    rpc.call('eth_getBalance', [vault, block]).then(BigInt),
+    rpc.read('eth_getBalance', [vault], block).then(BigInt),
   ]);
   const codehash = code.length === 0 ? EMPTY_CODEHASH : bytesToHex(keccak_256(code));
   const [blobCode, verifierCodehash] = await Promise.all([
@@ -113,7 +131,7 @@ export async function readVault(rpc, vault, block) {
 }
 
 /** factory.vaultAddress(ecdsaSigner, pkBlob, expectedPkBlobCodehash, salt) */
-export async function predictVault(rpc, factory, ecdsaSigner, pkBlob, blobCodehash, salt, block = 'latest') {
+export async function predictVault(rpc, factory, ecdsaSigner, pkBlob, blobCodehash, salt, block) {
   const data =
     selector('vaultAddress(address,address,bytes32,bytes32)') +
     addressWord(ecdsaSigner) +

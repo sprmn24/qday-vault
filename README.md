@@ -49,16 +49,16 @@ The ML-DSA-44 verifier is deployed through the standard CREATE2 deployer (`0x4e5
 | `qday check-key --dir DIR` | Owner check: the key re-derives from its seed, passes the centred-lift floor, its blob equals `prepare(pk)`, and every value in `public.json` matches the key files. Missing key material is a failure, not a skipped check |
 | `qday check-key --public-key FILE --blob-address ADDR --rpc URL` | Public check without the seed (the seed binding is reported as skipped), including a byte-for-byte comparison with the deployed blob |
 | `qday check-vault --vault ADDR --rpc URL [--dir DIR \| --public-key FILE --ecdsa-address ADDR] [--salt BYTES32]` | Confirms the address runs the genuine vault code with the pinned verifier, a non-zero ECDSA signer and a well-formed, intact key blob. With a key, also that the vault uses exactly that ML-DSA-44 key and ECDSA address. With `--salt`, also that the factory has the pinned code and created the vault with these keys; after a rotation this can no longer be established, so asking for it fails |
-| `qday check-deployment --rpc URL` | Checks the CREATE2 deployer, the verifier and the factory on the chain against the pinned code hashes |
+| `qday check-deployment --rpc URL` | Checks the CREATE2 deployer, the Keccak helper, the verifier and the factory on the chain against the pinned code hashes |
 | `qday sign --vault ADDR --rpc URL --dir DIR --to ADDR --value-ether N` | Signs an operation with both keys and prints the `execute` calldata. Refuses unless the keys are the vault's, and checks the ECDSA half completely before any ML-DSA-44 signature is made. A key rotation is only signed with `--new-dir`, whose key must pass every owner check and match the calldata, and whose ECDSA key must be shown to be under the owner's control; `--nonce` and `--key-epoch` refuse to sign unless the node reports exactly those values |
 
-Key checks follow the verifier's [SAFETY.md](https://github.com/fireblocks-labs/evm-ml-dsa-verifier/blob/main/docs/SAFETY.md), section 3.1: the public key must re-derive from its KeyGen seed (the complete criterion: no seed produces a degenerate key), and the centred-lift floor is applied as well, since it is the check a third party can run without the seed.
+Key checks follow the verifier's [SAFETY.md](https://github.com/fireblocks-labs/evm-ml-dsa-verifier/blob/cca262b537a5ac2ee55efb427e5c61de0308e566/docs/SAFETY.md), section 3.1: the public key must re-derive from its KeyGen seed (the complete criterion: no seed produces a degenerate key), and the centred-lift floor is applied as well, since it is the check a third party can run without the seed.
 
 **Signing with a wallet.** If the key directory has no `ecdsa.key`, run `qday sign ... --deadline <unix time> --typed-data`, sign the printed EIP-712 data in your wallet (`eth_signTypedData_v4`), then run the same command with `--ecdsa-signature <signature>` instead of `--typed-data`. `check-vault --dir` works in this setup too and compares the vault's signer with the address in `public.json`. The end-to-end test runs this flow with a key directory that has no `ecdsa.key`, using `cast` as an independent EIP-712 implementation in place of the wallet.
 
 **Rotating to a wallet.** A rotation to an address nobody controls would lock the vault for good. If the new key directory has no `ecdsa.key`, run `qday sign ... --new-dir DIR --new-typed-data`, sign the printed data in the **new** wallet, then run the same command with `--new-ecdsa-signature <signature>` instead. That signature covers the vault, the new keys and the current nonce, and cannot authorise an operation.
 
-**Trusting the node.** Every command checks that the node reports the expected chain (QMS Testnet, 19480, unless `--chain-id` says otherwise) and reads all state at one block. Plain `http://` is accepted only for a node on the same machine. The node is still trusted for what it reports, so use one you trust, and check a vault independently (for example on the block explorer) before funding it. A node that reports a wrong nonce can get you to sign an operation that becomes valid later, until its deadline; pass `--nonce` when signing through a node you do not fully trust.
+**Trusting the node.** Every command checks that the node reports the expected chain (QMS Testnet, 19480, unless `--chain-id` says otherwise) and reads all related state at one block, named by its hash (EIP-1898). Plain `http://` is accepted only for a node on the same machine, and redirects are refused. The node is still trusted for what it reports, so use one you trust, and check a vault independently (for example on the block explorer) before funding it. A node that reports a wrong nonce can get you to sign an operation that becomes valid later, until its deadline; pass `--nonce` when signing through a node you do not fully trust.
 
 **What to publish.** `mldsa.seed` is the post-quantum secret: never publish or commit it. `mldsa.pub`, `blob.hex` and `public.json` are public. `ecdsa.key` is secret for a normal vault; for the Q-Day Challenge vault it is the one file deliberately published. `.gitignore` excludes the secret file names.
 
@@ -76,11 +76,11 @@ The verifier calls a Keccak-f[1600] helper deployed as raw code at `0x12BA107125
 Every vault has the same runtime code, so the code hash identifies the vault code. It does not prove how the vault's storage was set: the same code could be placed elsewhere with other storage. `qday check-vault` therefore also checks the stored signer and key blob, and with `--salt` that the pinned factory created the vault. The addresses and hashes live in [`cli/src/constants.json`](cli/src/constants.json) and the tests reproduce each one from source with the pinned toolchain.
 
 ```bash
-FOUNDRY_FFI=false forge script script/DeployCore.s.sol --rpc-url <url> --account <name> --broadcast
+forge script script/DeployCore.s.sol --rpc-url <url> --account <name> --broadcast
 qday check-deployment --rpc <url>
 ```
 
-The tests need `ffi` (they sign with the CLI code); deployment does not, so it runs with `ffi` off.
+The tests need `ffi` (they sign with the CLI code); deployment does not, so `ffi` is off unless you pass `--ffi`.
 
 `script/e2e-local.sh` runs the whole flow on a local chain: deploy and check the deployment on the chain, generate keys, register the key, create and fund a vault, check it as the owner and as the public would, refuse a node on the wrong chain, withdraw with both signatures, withdraw with the ECDSA half signed in a wallet, attempt a withdrawal with the leaked ECDSA key and another ML-DSA-44 key (it must fail with `BadMldsaSignature`), refuse a contract with the genuine code but forged storage, rotate both keys, and rotate to a signer held in a wallet. CI runs it on every push.
 
@@ -119,10 +119,11 @@ Contract metadata is part of the bytecode, so the pinned code hashes depend on t
 ```bash
 git clone --recursive https://github.com/sprmn24/qday-vault.git
 cd qday-vault
-forge test -vv
+npm --prefix cli ci
+forge test --ffi -vv
 ```
 
-What the tests cover today (62 Solidity tests, 28 CLI tests, and the end-to-end run):
+What the tests cover today (65 Solidity tests, 31 CLI tests, and the end-to-end run):
 
 - **The Q-Day property.** With the ECDSA key known to an attacker, neither withdrawing nor rotating keys works without the vault's ML-DSA-44 key. A genuine ML-DSA-44 signature does not carry over to an operation with a changed recipient, amount, calldata, deadline, nonce, vault or chain, even when the attacker re-signs the ECDSA part.
 - **Both keys are required.** A valid ML-DSA-44 signature with the wrong ECDSA key is rejected too.
@@ -151,9 +152,15 @@ git diff --exit-code test/fixtures
 
 ## Security
 
-This is experimental code and has not been audited. The on-chain ML-DSA-44 verifier is unaudited research code from its authors, and the core of its Keccak-f[1600] helper is generated code whose generator is not published. The vault pins the verifier's and helper's code by hash, which proves the code never changes, not that it is correct. Everything in this project rests on the verifier being sound.
+This is experimental code and has not been audited. The on-chain ML-DSA-44 verifier is unaudited research code from its authors, and the core of its Keccak-f[1600] helper is generated code whose generator is not published. The vault pins the verifier's and helper's code by hash, which proves that the code is byte for byte the pinned code each time it is checked, not that it is correct. Everything in this project rests on the verifier being sound.
 
-**Known limitation: the submitter chooses the gas.** A signed operation has no gas field. Whoever submits it can pick a gas limit at which the vault's call succeeds while a gas-hungry sub-call inside the target runs out of gas, if the target tolerates that failure (for example a multicall with `allowFailure`). The operation then counts as done and uses its nonce. Native transfers and the vault's own functions are not affected, and no value can be redirected. Avoid such targets, or have them revert on a failed sub-call. A test documents the behaviour.
+**Known limitation: the submitter chooses the gas.** A signed operation has no gas field. Whoever submits it can pick a gas limit at which the vault's call succeeds while a gas-hungry sub-call inside the target runs out of gas, if the target tolerates that failure (for example a multicall with `allowFailure`). The operation then counts as done and uses its nonce. The signed recipient, amount and calldata cannot be changed, and a plain payment to an address without code is not affected. What a recipient with code does next can depend on the gas; that includes tokens and accounts that delegate to code (EIP-7702). Avoid targets that tolerate a failed sub-call. A test documents the behaviour.
+
+**Other known limitations.** None of them lets anyone spend without both keys. Each has a test, and the next contract version addresses them ([plan](docs/plan-90-days.md)).
+
+- `execute` copies everything the target returns. If a huge response uses up the gas, the operation rolls back and keeps its nonce.
+- `transferToken` accepts a token that returns nothing. An account that delegates to an address without code passes as such a token, so check the token address before signing.
+- The factory's `vaultAddress` also answers for deployed code that is not a key blob, although creating that vault would fail. Create a vault and run `qday check-vault` before funding it.
 
 An internal review of the contracts and how each finding was handled is in [docs/security-review-2026-12.md](docs/security-review-2026-12.md). The verifier cannot validate a public key on-chain, so the key owner must generate and validate the key locally before funding a vault; the checks are listed there.
 

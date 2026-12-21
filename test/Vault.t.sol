@@ -37,6 +37,15 @@ contract OversizedReturnToken {
     }
 }
 
+/// Does its work, then returns a megabyte.
+contract HugeReturn {
+    fallback() external {
+        assembly {
+            return(0, 1000000)
+        }
+    }
+}
+
 /// Pre-standard token that returns nothing.
 contract NoReturnToken {
     mapping(address => uint256) public balanceOf;
@@ -527,8 +536,7 @@ contract VaultTest is MLDSADeployer {
     /// Documents a known limitation: the signed operation has no gas field,
     /// so whoever submits it chooses the gas. A target that tolerates a failed
     /// sub-call can then succeed without doing its work, and the nonce is used.
-    /// Native transfers to accounts and the vault's own functions are not
-    /// affected; see the README.
+    /// A plain payment to an address without code is not affected; see the README.
     function test_knownLimitation_submitterChoosesGas() public {
         Heavy heavy = new Heavy();
         Tolerant target = new Tolerant(heavy);
@@ -537,6 +545,37 @@ contract VaultTest is MLDSADeployer {
         vault.execute{gas: 3_000_000}(op.to, op.value, op.data, op.deadline, e, m);
         assertEq(vault.nonce(), 1);
         assertFalse(heavy.done(), "sub-call ran out of gas");
+
+        // The same operation does its work when submitted with enough gas.
+        (e, m) = _sign("key-a", OWNER_KEY, vault, op, 1);
+        vault.execute{gas: 6_000_000}(op.to, op.value, op.data, op.deadline, e, m);
+        assertEq(vault.nonce(), 2);
+        assertTrue(heavy.done(), "enough gas");
+    }
+
+    /// Documents a known limitation: `execute` copies everything the target
+    /// returns. A huge response costs gas; if that runs out, the operation
+    /// rolls back, keeps its nonce and can be submitted again with more.
+    function test_knownLimitation_executeCopiesAllReturnData() public {
+        Op memory op = _op(address(new HugeReturn()), 0, "");
+        (bytes memory e, bytes memory m) = _sign("key-a", OWNER_KEY, vault, op, 0);
+        (bool ok,) = address(vault).call{gas: 5_000_000}(
+            abi.encodeCall(QDayVault.execute, (op.to, op.value, op.data, op.deadline, e, m))
+        );
+        assertFalse(ok, "ran out of gas copying");
+        assertEq(vault.nonce(), 0);
+        vault.execute{gas: 30_000_000}(op.to, op.value, op.data, op.deadline, e, m);
+        assertEq(vault.nonce(), 1);
+    }
+
+    /// Documents a known limitation: an account that delegates to an address
+    /// without code (EIP-7702) has a code length, so it passes for a token that
+    /// returns nothing. No transfer happens and the nonce is used.
+    function test_knownLimitation_delegatedAccountPassesAsToken() public {
+        address token = makeAddr("delegated-account");
+        vm.etch(token, abi.encodePacked(hex"ef0100", makeAddr("no-code")));
+        _run(_op(address(vault), 0, abi.encodeCall(QDayVault.transferToken, (token, recipient, 1))));
+        assertEq(vault.nonce(), 1);
     }
 
     // ------------------------------------------------------------ key blobs
@@ -670,6 +709,15 @@ contract VaultTest is MLDSADeployer {
         factory.vaultAddress(owner, blobA, hashB, bytes32("x"));
         // An undeployed blob still gets a prediction.
         factory.vaultAddress(owner, makeAddr("future-blob"), hashA, bytes32("x"));
+    }
+
+    /// Documents a known limitation: for deployed code that is not a key blob,
+    /// `vaultAddress` answers although creation would revert.
+    function test_knownLimitation_predictsForDeployedNonBlob() public {
+        bytes32 hash = address(verifier).codehash;
+        assertTrue(factory.vaultAddress(owner, address(verifier), hash, bytes32("x")) != address(0));
+        vm.expectRevert(QDayVault.InvalidKeyBlob.selector);
+        factory.createVault(owner, address(verifier), hash, bytes32("x"));
     }
 
     function test_createVaultIsIdempotent() public {

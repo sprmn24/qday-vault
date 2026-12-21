@@ -92,8 +92,9 @@ A separate review of the CLI, deploy script and end-to-end script (commits
 A final internal review of the whole repository at `1e03185`, including
 the live challenge vault, concluded that the Q-Day property holds: with the
 published ECDSA key, all public data and the genuine withdrawal's signatures,
-no one can move value, rotate keys or change any other state of the vault
-without a new valid ML-DSA-44 signature. It rests on the verifier being sound,
+no one can make the vault spend, or change its keys, without a valid
+ML-DSA-44 signature for that operation. (Anyone can deposit, and anyone can
+submit an operation that both keys have already signed.) It rests on the verifier being sound,
 the ML-DSA-44 key being generated honestly and kept secret, and that key being
 used for this vault only.
 
@@ -105,7 +106,7 @@ Critical, High or Medium issue.
 
 | ID | Severity | Finding | Resolution |
 |---|---|---|---|
-| QV-01 | Low | The submitter chooses the gas, so a target that tolerates a failed sub-call can succeed without doing its work, using the nonce | **Documented.** Fixing it needs a signed gas field, which changes the vault code; the deployed vaults keep the current code. Native transfers and the vault's own functions are not affected. A test shows the behaviour and the README describes it as a known limitation. |
+| QV-01 | Low | The submitter chooses the gas, so a target that tolerates a failed sub-call can succeed without doing its work, using the nonce | **Documented.** Fixing it needs a signed gas field, which changes the vault code; the deployed vaults keep the current code. A plain payment to an address without code is not affected. A test shows the behaviour and the README describes it as a known limitation. |
 | QV-02 | Low | `check-vault` trusted the code hash, but the genuine code can be placed elsewhere with forged storage, for example a zero ECDSA signer | **Fixed in the CLI.** `check-vault` also requires a non-zero signer and a 20,545-byte blob with the 0x00 prefix, compares the signer with `--ecdsa-address` in public mode, and with `--salt` checks that the pinned factory created the vault. The end-to-end run builds such a forged contract and shows it refused. A contract-side check (reject a recovered zero address) is noted for the next version. |
 | QV-03 | Low | Owners who sign ECDSA in a wallet could not run `check-vault --dir`, and the public check never compared the ECDSA signer | **Fixed.** Without `ecdsa.key`, the signer is compared with `public.json`; public mode takes `--ecdsa-address`. Tested end to end. |
 | QV-04 | Low | The pinned code hashes depended on forge adding a remapping automatically | **Fixed.** All remappings are declared and auto-detection is off; the pins are unchanged. CI pins the Foundry nightly. |
@@ -114,8 +115,8 @@ Critical, High or Medium issue.
 | QV-07 | Info | Addresses were accepted in any case without a checksum check | **Fixed.** Mixed-case addresses must be valid EIP-55. Tested. |
 | QV-08 | Info | `sign` would sign a key rotation without validating the new key | **Fixed.** A rotation is only signed with `--new-dir`; the new key must pass every owner check and match the calldata's signer, blob address and hash, and the blob must be deployed. Tested end to end, including a live rotation. |
 | QV-09 | Info | A lying node could get the owner to sign for a future nonce | **Mitigated.** `--nonce` and `--key-epoch` refuse to sign unless the node reports exactly those values; plain `http://` is refused for remote nodes. The remaining trust is documented. |
-| QV-10 | Info | The verifier is unaudited and its Keccak helper core has no published generator | **Documented** in the README's Security section. Pinning by code hash proves the code never changes, not that it is correct. |
-| QV-11 | Info | `ffi` was on for deployment; CI used a floating nightly and actions pinned by tag | **Fixed.** Deployment runs with `FOUNDRY_FFI=false`; CI pins the Foundry nightly and every action by commit SHA, with read-only permissions. |
+| QV-10 | Info | The verifier is unaudited and its Keccak helper core has no published generator | **Documented** in the README's Security section. Pinning by code hash proves that the code is the pinned code when it is checked, not that it is correct. |
+| QV-11 | Info | `ffi` was on for deployment; CI used a floating nightly and actions pinned by tag | **Fixed.** Deployment runs with `ffi` off; CI pins the Foundry nightly and every action by commit SHA, with read-only permissions. |
 
 It also listed documentation that overstated what was tested or checked. The
 README and the challenge page were corrected, and the gaps it named now have
@@ -124,3 +125,31 @@ the vault's own `execute`, two operations in one transaction, deposits with a
 2,300 gas stipend, unknown selectors, the degenerate-key window and the floor
 boundary, the public check of a vault, the wallet signing flow without
 `ecdsa.key`, and the on-chain deployment check.
+
+## Follow-up review
+
+A further internal review at `45ff255` covered the contracts, the CLI and the
+documentation. It found no way to spend from a genuine vault without both
+signatures. It did not try to bypass the ML-DSA-44 verifier itself. It
+reproduced the pinned addresses and code hashes from source, and the challenge
+vault's address offline. The contracts are unchanged, so the published source
+is still the deployed code.
+
+| ID | Severity | Finding | Resolution |
+|---|---|---|---|
+| R-01 | Medium | `check-vault --salt` reported success for a rotated vault, whose provenance cannot be established, and did not check the factory's code | **Fixed.** Provenance that was asked for and cannot be established is a failure. The factory's code hash is checked at the same block. Tested end to end. |
+| R-02 | Medium | `check-key --dir` did not compare `public.json`, which deployment reads, with the keys | **Fixed.** Every value is recomputed from the key files. Tested. |
+| R-03 | Low | A malformed `public.json` could turn the signer comparison into a skipped check | **Fixed.** It must be an object with a valid, non-zero `ecdsaAddress`. Tested. |
+| R-04 | Medium | A rotation to a wallet address was signed without evidence that the owner controls it, which could lock the vault | **Fixed.** Without `ecdsa.key`, the new wallet must sign an EIP-712 message that covers the vault, the new keys and the nonce. A rotation with a value is refused. Tested end to end. |
+| R-05 | Low | The CLI followed redirects from the node | **Fixed.** Redirects are refused. Tested. |
+| R-06 | Low | Related reads were tied to a block height, which can name different blocks | **Fixed.** Reads name the block by hash (EIP-1898) and fail if the node cannot serve it. Tested. |
+| R-07 | Low | `execute` copies unbounded return data | **Documented and tested**; to be fixed in the next contract version. The operation rolls back and keeps its nonce. |
+| R-08 | Low | `vaultAddress` answers for deployed code that is not a key blob | **Documented and tested**; to be fixed in the next contract version. Creation reverts. |
+| R-09 | Low | An account that delegates to an address without code passes as a token that returns nothing | **Documented and tested**; to be fixed in the next contract version. |
+| R-10 | Low | Commands accepted options they do not use, such as `sign --salt` | **Fixed.** Each command refuses options it does not use. Tested. |
+| R-11 | Info | `check-deployment` did not check the Keccak helper | **Fixed.** It is pinned and checked. The end-to-end run replaces each contract in turn and expects a failure. |
+| R-12 | Low | The deploy script's documented command ran with `ffi` on | **Fixed.** `ffi` is off by default and only the tests turn it on. |
+
+It also asked for narrower wording in several places and named untested cases.
+The README and this file were corrected. New tests cover a wrong expected
+signer, a wrong key epoch and a replacement key blob that is not deployed yet.

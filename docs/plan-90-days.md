@@ -7,7 +7,9 @@ Day 1 is the start of the program cohort.
 ## Days 1-30: from vault to account
 
 - Vault v2 with a signed gas field, which closes the known limitation QV-01,
-  and an explicit check that rejects a zero ECDSA signer.
+  and an explicit check that rejects a zero ECDSA signer. It also closes the
+  other known limitations in the README: bounded return data, stricter token
+  checks and stricter address predictions.
 - An ERC-4337 account that uses the same two signatures and the same pinned
   verifier.
 - Gas and calldata measurements for both, published in this repository.

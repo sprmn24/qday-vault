@@ -41,8 +41,8 @@ Commands
                fails after a key rotation: the creation keys are gone.
 
   check-deployment --rpc URL
-               Check the CREATE2 deployer, verifier and factory on the chain
-               against the pinned code hashes.
+               Check the CREATE2 deployer, Keccak helper, verifier and factory
+               on the chain against the pinned code hashes.
 
   sign         --vault ADDR --rpc URL --dir DIR --to ADDR
                [--value WEI | --value-ether AMOUNT] [--data HEX]
@@ -438,7 +438,7 @@ async function checkVault(opts) {
 
   console.log(`vault       ${state.vault}`);
   console.log(`chain id    ${chainId}`);
-  console.log(`block       ${BigInt(state.block)}`);
+  console.log(`block       ${state.block.number}`);
   console.log(`balance     ${state.balance} wei`);
   console.log(`ecdsaSigner ${state.ecdsaSigner}`);
   console.log(`pkBlob      ${state.pkBlob}`);
@@ -453,13 +453,14 @@ async function checkDeployment(opts) {
   const { rpc, chainId } = chainOptions(opts);
   await rpc.requireChainId(chainId);
   const block = await rpc.pinBlock();
-  const [deployer, verifier, factory] = await Promise.all(
-    [constants.create2Deployer, constants.verifier, constants.factory].map((a) => rpc.codehash(a, block)),
+  const [deployer, helper, verifier, factory] = await Promise.all(
+    [constants.create2Deployer, constants.keccakHelper, constants.verifier, constants.factory].map((a) => rpc.codehash(a, block)),
   );
   console.log(`chain id    ${chainId}`);
-  console.log(`block       ${BigInt(block)}\n`);
+  console.log(`block       ${block.number}\n`);
   const ok = report([
     check(deployer === constants.create2DeployerCodehash, `CREATE2 deployer ${constants.create2Deployer} has the standard code`),
+    check(helper === constants.keccakHelperCodehash, `Keccak helper ${constants.keccakHelper} has the pinned code`),
     check(verifier === constants.verifierCodehash, `verifier ${constants.verifier} has the pinned code`),
     check(factory === constants.factoryCodehash, `factory ${constants.factory} has the pinned code`),
   ]);
@@ -544,7 +545,7 @@ Sign this EIP-712 data with ${state.ecdsaSigner}, then run the same command agai
       {
         vault: state.vault,
         chainId: chainId.toString(),
-        block: BigInt(state.block).toString(),
+        block: state.block.number.toString(),
         nonce: state.nonce.toString(),
         keyEpoch: state.keyEpoch.toString(),
         to: op.to,
@@ -620,42 +621,34 @@ function typedData(chainId, vault, m) {
 
 // -------------------------------------------------------------------- main
 
-const commands = { keygen, 'check-key': checkKey, 'check-vault': checkVault, 'check-deployment': checkDeployment, sign };
+const NODE = ['rpc', 'chain-id'];
+// Each command lists the options it uses. Anything else is refused, so an
+// option that promises a check is never accepted by a command without it.
+const commands = {
+  keygen: [keygen, ['out']],
+  'check-key': [checkKey, [...NODE, 'dir', 'public-key', 'blob-address']],
+  'check-vault': [checkVault, [...NODE, 'vault', 'dir', 'public-key', 'ecdsa-address', 'salt']],
+  'check-deployment': [checkDeployment, NODE],
+  sign: [
+    sign,
+    [
+      ...NODE, 'vault', 'dir', 'to', 'value', 'value-ether', 'data', 'deadline', 'valid-for', 'out', 'typed-data',
+      'ecdsa-signature', 'nonce', 'key-epoch', 'new-dir', 'new-typed-data', 'new-ecdsa-signature',
+    ],
+  ],
+};
+const FLAGS = ['typed-data', 'new-typed-data'];
 
 const [command, ...rest] = process.argv.slice(2);
-if (!commands[command]) {
+if (!Object.hasOwn(commands, command ?? '')) {
   console.log(USAGE);
   process.exit(command && command !== '--help' && command !== 'help' ? 1 : 0);
 }
 try {
-  const { values: opts } = parseArgs({
-    args: rest,
-    options: {
-      out: { type: 'string' },
-      dir: { type: 'string' },
-      rpc: { type: 'string' },
-      'chain-id': { type: 'string' },
-      vault: { type: 'string' },
-      to: { type: 'string' },
-      value: { type: 'string' },
-      'value-ether': { type: 'string' },
-      data: { type: 'string' },
-      deadline: { type: 'string' },
-      'valid-for': { type: 'string' },
-      'public-key': { type: 'string' },
-      'blob-address': { type: 'string' },
-      'ecdsa-signature': { type: 'string' },
-      'typed-data': { type: 'boolean' },
-      'ecdsa-address': { type: 'string' },
-      salt: { type: 'string' },
-      nonce: { type: 'string' },
-      'key-epoch': { type: 'string' },
-      'new-dir': { type: 'string' },
-      'new-typed-data': { type: 'boolean' },
-      'new-ecdsa-signature': { type: 'string' },
-    },
-  });
-  await commands[command](opts);
+  const [run, names] = commands[command];
+  const options = Object.fromEntries(names.map((n) => [n, { type: FLAGS.includes(n) ? 'boolean' : 'string' }]));
+  const { values: opts } = parseArgs({ args: rest, options });
+  await run(opts);
 } catch (err) {
   console.error(`error: ${err.message}`);
   process.exit(1);

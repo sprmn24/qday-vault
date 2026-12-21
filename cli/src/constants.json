@@ -2,6 +2,8 @@
   "chainId": 19480,
   "create2Deployer": "0x4e59b44847b379578588920cA78FbF26c0B4956C",
   "create2DeployerCodehash": "0x2fa86add0aed31f33a762c9d88e807c475bd51d0f52bd0955754b2608f7e4989",
+  "keccakHelper": "0x12BA107125efcD2fF65c638d20f2fc3a38573ef6",
+  "keccakHelperCodehash": "0x4afb4435879cdf8e50474c7aab2bc3a679caed432550ad6dba64f509309a817b",
   "verifier": "0x4AA4395406c2e388d28a65e9F9A88E8D08786D59",
   "verifierCodehash": "0xe77847bca21e43821e2d1b0d89917aff52c36a13bfa91f16032a9d472ee3da8b",
   "factory": "0xb21681700121d9Eb2c0eeC36430AC9620D149Bab",

@@ -29,7 +29,7 @@ jobs:
         run: npm --prefix cli ci
 
       - name: Run tests
-        run: forge test -vv
+        run: forge test --ffi -vv
 
   cli:
     runs-on: ubuntu-latest

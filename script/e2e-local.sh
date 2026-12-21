@@ -35,10 +35,15 @@ done
 [ "$(cast chain-id --rpc-url "$RPC")" = "$CHAIN_ID" ] || { echo "anvil did not start" >&2; exit 1; }
 
 step() { printf '\n== %s\n' "$*"; }
+rejects() { # rejects PATTERN COMMAND ARGS...: the qday command must fail, and for the stated reason
+  local pattern="$1"; shift
+  if $QDAY "$@" >"$WORK/rejected.log" 2>&1; then echo "passed, expected: $pattern" >&2; exit 1; fi
+  grep -q -- "$pattern" "$WORK/rejected.log" || { cat "$WORK/rejected.log" >&2; exit 1; }
+}
 codehash() { cast keccak "$(cast code "$1" --rpc-url "$RPC")"; }
 
 step "deploy verifier and factory"
-FOUNDRY_FFI=false forge script script/DeployCore.s.sol --rpc-url "$RPC" --private-key "$FUNDER_KEY" --broadcast >/dev/null
+forge script script/DeployCore.s.sol --rpc-url "$RPC" --private-key "$FUNDER_KEY" --broadcast >/dev/null
 FACTORY=$(const factory)
 [ "$(codehash "$FACTORY")" = "$(const factoryCodehash)" ] || { echo "factory code differs" >&2; exit 1; }
 [ "$(codehash "$(const verifier)")" = "$(const verifierCodehash)" ] || { echo "verifier code differs" >&2; exit 1; }
@@ -58,7 +63,6 @@ cast send "$FACTORY" "registerKey(bytes,bytes)" "$(cat "$WORK/owner/mldsa.pub")"
 cast send "$FACTORY" "createVault(address,address,bytes32,bytes32)" "$OWNER_ADDR" "$BLOB" "$BLOB_HASH" "$SALT" \
   --rpc-url "$RPC" --private-key "$FUNDER_KEY" >/dev/null
 VAULT=$(cast call "$FACTORY" "vaultAddress(address,address,bytes32,bytes32)(address)" "$OWNER_ADDR" "$BLOB" "$BLOB_HASH" "$SALT" --rpc-url "$RPC")
-cast send "$VAULT" --value 5ether --rpc-url "$RPC" --private-key "$FUNDER_KEY" >/dev/null
 echo "vault $VAULT"
 
 step "check the vault and the key"
@@ -72,6 +76,23 @@ $QDAY check-key --public-key "$WORK/owner/mldsa.pub" --blob-address "$BLOB" --rp
 grep -q '^SKIP  seed binding' "$WORK/public-check.log" || { echo "public check must mark the seed binding as skipped" >&2; exit 1; }
 $QDAY check-vault --vault "$VAULT" --rpc "$RPC" --chain-id "$CHAIN_ID" | grep -q '^SKIP  key checks' \
   || { echo "check-vault without a key must mark key checks as skipped" >&2; exit 1; }
+VAULT_ARGS=(--vault "$VAULT" --rpc "$RPC" --chain-id "$CHAIN_ID" --public-key "$WORK/owner/mldsa.pub")
+rejects "^FAIL  vault's ECDSA signer" check-vault "${VAULT_ARGS[@]}" --ecdsa-address "$RECIPIENT"
+
+step "a replaced helper, verifier or factory is noticed"
+for NAME in keccakHelper verifier factory; do
+  ADDR=$(const "$NAME"); CODE=$(cast code "$ADDR" --rpc-url "$RPC")
+  cast rpc anvil_setCode "$ADDR" 0x00 --rpc-url "$RPC" >/dev/null
+  rejects "^FAIL  .*$ADDR" check-deployment --rpc "$RPC" --chain-id "$CHAIN_ID"
+  [ "$NAME" != factory ] || rejects "^FAIL  factory $ADDR has the pinned code" check-vault "${VAULT_ARGS[@]}" --salt "$SALT"
+  cast rpc anvil_setCode "$ADDR" "$CODE" --rpc-url "$RPC" >/dev/null
+done
+$QDAY check-deployment --rpc "$RPC" --chain-id "$CHAIN_ID" >/dev/null
+echo "each one refused"
+
+step "fund the vault, now that it is checked"
+cast send "$VAULT" --value 5ether --rpc-url "$RPC" --private-key "$FUNDER_KEY" >/dev/null
+echo "vault holds 5 ether"
 
 step "refuse a node that reports a different chain"
 if $QDAY check-vault --vault "$VAULT" --rpc "$RPC" >/dev/null 2>&1; then
@@ -136,13 +157,15 @@ $QDAY keygen --out "$WORK/next" >/dev/null
 NEXT_ADDR=$(node -p "require('$WORK/next/public.json').ecdsaAddress")
 NEXT_BLOB=$(node -p "require('$WORK/next/public.json').blobAddress")
 NEXT_HASH=$(node -p "require('$WORK/next/public.json').blobCodehash")
-cast send "$FACTORY" "registerKey(bytes,bytes)" "$(cat "$WORK/next/mldsa.pub")" "$(cat "$WORK/next/blob.hex")" \
-  --rpc-url "$RPC" --private-key "$FUNDER_KEY" >/dev/null
 ROTATE=$(cast calldata "rotateKeys(address,address,bytes32)" "$NEXT_ADDR" "$NEXT_BLOB" "$NEXT_HASH")
 ROT_ARGS=(--vault "$VAULT" --rpc "$RPC" --chain-id "$CHAIN_ID" --dir "$WORK/owner" --to "$VAULT" --data "$ROTATE")
+rejects '^FAIL  new blob is deployed' sign "${ROT_ARGS[@]}" --new-dir "$WORK/next"
+cast send "$FACTORY" "registerKey(bytes,bytes)" "$(cat "$WORK/next/mldsa.pub")" "$(cat "$WORK/next/blob.hex")" \
+  --rpc-url "$RPC" --private-key "$FUNDER_KEY" >/dev/null
 if $QDAY sign "${ROT_ARGS[@]}" >/dev/null 2>&1; then echo "rotation signed without --new-dir" >&2; exit 1; fi
 if $QDAY sign "${ROT_ARGS[@]}" --new-dir "$WORK/attacker" >/dev/null 2>&1; then echo "rotation signed for a key that is not in the calldata" >&2; exit 1; fi
-if $QDAY sign "${ROT_ARGS[@]}" --new-dir "$WORK/next" --nonce 7 >/dev/null 2>&1; then echo "signed despite a nonce mismatch" >&2; exit 1; fi
+rejects 'node reports nonce 2' sign "${ROT_ARGS[@]}" --new-dir "$WORK/next" --nonce 7
+rejects 'node reports key epoch 0' sign "${ROT_ARGS[@]}" --new-dir "$WORK/next" --key-epoch 1
 $QDAY sign "${ROT_ARGS[@]}" --new-dir "$WORK/next" --nonce 2 --key-epoch 0 --out "$WORK/rotate.calldata" >/dev/null 2>&1
 cast send "$VAULT" "$(cat "$WORK/rotate.calldata")" --rpc-url "$RPC" --private-key "$FUNDER_KEY" >/dev/null
 [ "$(cast call "$VAULT" "keyEpoch()(uint256)" --rpc-url "$RPC")" = "1" ] || { echo "key epoch did not advance" >&2; exit 1; }
@@ -151,10 +174,7 @@ if $QDAY check-vault --vault "$VAULT" --rpc "$RPC" --chain-id "$CHAIN_ID" --dir 
   echo "old keys still pass after rotation" >&2; exit 1
 fi
 # Provenance that was asked for but cannot be established is a failure, not a skipped check.
-if $QDAY check-vault --vault "$VAULT" --rpc "$RPC" --chain-id "$CHAIN_ID" --dir "$WORK/next" --salt "$SALT" >"$WORK/rotated.log"; then
-  echo "check-vault --salt passed for a rotated vault" >&2; exit 1
-fi
-grep -q '^FAIL  factory provenance' "$WORK/rotated.log" || { cat "$WORK/rotated.log" >&2; exit 1; }
+rejects '^FAIL  factory provenance' check-vault --vault "$VAULT" --rpc "$RPC" --chain-id "$CHAIN_ID" --dir "$WORK/next" --salt "$SALT"
 $QDAY sign --vault "$VAULT" --rpc "$RPC" --chain-id "$CHAIN_ID" --dir "$WORK/next" --to "$RECIPIENT" \
   --value-ether 0.5 --out "$WORK/after-rotation.calldata" >/dev/null 2>&1
 cast send "$VAULT" "$(cat "$WORK/after-rotation.calldata")" --rpc-url "$RPC" --private-key "$FUNDER_KEY" >/dev/null
@@ -171,16 +191,11 @@ cast send "$FACTORY" "registerKey(bytes,bytes)" "$(cat "$WORK/wallet-next/mldsa.
   --rpc-url "$RPC" --private-key "$FUNDER_KEY" >/dev/null
 W_ROTATE=$(cast calldata "rotateKeys(address,address,bytes32)" "$W_ADDR" "$W_BLOB" "$W_HASH")
 W_ARGS=(--vault "$VAULT" --rpc "$RPC" --chain-id "$CHAIN_ID" --dir "$WORK/next" --to "$VAULT" --data "$W_ROTATE" --new-dir "$WORK/wallet-next")
-refused() { # refused PATTERN ARGS...: sign must fail for the stated reason
-  local pattern="$1"; shift
-  if $QDAY sign "$@" >"$WORK/refused.log" 2>&1; then echo "signed, expected: $pattern" >&2; exit 1; fi
-  grep -q "$pattern" "$WORK/refused.log" || { cat "$WORK/refused.log" >&2; exit 1; }
-}
-refused '^FAIL  control of the new ECDSA key' "${W_ARGS[@]}"
-refused 'does not accept a value' "${W_ARGS[@]}" --value 1
+rejects '^FAIL  control of the new ECDSA key' sign "${W_ARGS[@]}"
+rejects 'does not accept a value' sign "${W_ARGS[@]}" --value 1
 $QDAY sign "${W_ARGS[@]}" --new-typed-data >"$WORK/accept.json" 2>/dev/null
 WRONG_SIG=$(cast wallet sign --data --from-file "$WORK/accept.json" --private-key "$FUNDER_KEY")
-refused '^FAIL  control of the new ECDSA key' "${W_ARGS[@]}" --new-ecdsa-signature "$WRONG_SIG"
+rejects '^FAIL  control of the new ECDSA key' sign "${W_ARGS[@]}" --new-ecdsa-signature "$WRONG_SIG"
 ACCEPT_SIG=$(cast wallet sign --data --from-file "$WORK/accept.json" --private-key "$WALLET_KEY")
 $QDAY sign "${W_ARGS[@]}" --new-ecdsa-signature "$ACCEPT_SIG" --out "$WORK/wallet-rotate.calldata" >/dev/null 2>&1
 cast send "$VAULT" "$(cat "$WORK/wallet-rotate.calldata")" --rpc-url "$RPC" --private-key "$FUNDER_KEY" >/dev/null

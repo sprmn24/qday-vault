@@ -12,9 +12,9 @@ The vault contract verifies both on-chain. A leaked or broken ECDSA key alone ca
 
 ## Why
 
-QMS finalizes blocks with a hybrid of a NIST post-quantum signature and a classical one. User accounts on QMS still rely on ECDSA alone: whoever holds the ECDSA key controls the account.
+QMS finalizes blocks with a [hybrid signature](https://qms.finance/news/testnet-2-post-quantum-security-and-the-road-to-mainnet): ML-DSA-44 and Ed25519, and both must verify. User accounts on QMS still rely on ECDSA alone: whoever holds the ECDSA key controls the account. Post-quantum smart accounts are in design at QMS.
 
-Q-Day Vault brings the same hybrid idea to the account layer, today, without waiting for protocol changes.
+Q-Day Vault brings the same hybrid idea to the account layer, today, without waiting for protocol changes. It uses the same post-quantum scheme, ML-DSA-44, paired with the ECDSA key that wallets already have.
 
 ## How it works
 
@@ -102,7 +102,11 @@ A funded vault on QMS Testnet whose **ECDSA private key is published**, as if a 
 - [x] CLI: key generation, key validation, vault checks, signing
 - [x] Deployed and verified on QMS Testnet
 - [x] Q-Day Challenge vault
-- [ ] Session keys for AI agents, granted and revoked with the post-quantum key
+- [ ] Signed gas field and ERC-4337 account
+- [ ] Session keys for AI agents, granted and revoked with both keys
+- [ ] Web page to create and check a vault, with keys generated locally
+
+The next 90 days, with what counts as done: [docs/plan-90-days.md](docs/plan-90-days.md).
 
 ## Build and test
 

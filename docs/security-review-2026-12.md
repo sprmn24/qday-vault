@@ -89,7 +89,7 @@ A separate review of the CLI, deploy script and end-to-end script (commits
 
 ## Final review
 
-An independent final review of the whole repository at `1e03185`, including
+A final internal review of the whole repository at `1e03185`, including
 the live challenge vault, concluded that the Q-Day property holds: with the
 published ECDSA key, all public data and the genuine withdrawal's signatures,
 no one can move value, rotate keys or change any other state of the vault

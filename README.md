@@ -7,7 +7,7 @@ A two-key vault for QMS Network. Every withdrawal needs two signatures:
 
 The vault contract verifies both on-chain. A leaked or broken ECDSA key alone cannot move funds.
 
-> **Status:** in development. Target network: QMS Testnet 2 (chain ID 19480).
+> **Status:** live on QMS Testnet 2 (chain ID 19480), with a public [Q-Day Challenge](challenge/README.md).
 > Not audited. Do not use with real funds.
 
 ## Why
@@ -63,10 +63,12 @@ Key checks follow the verifier's [SAFETY.md](https://github.com/fireblocks-labs/
 
 The verifier and the factory are deployed through the standard CREATE2 deployer, so they have the same address on every chain that has it:
 
-| Contract | Address |
-|---|---|
-| ML-DSA-44 verifier | `0x4AA4395406c2e388d28a65e9F9A88E8D08786D59` |
-| QDayVaultFactory | `0xb21681700121d9Eb2c0eeC36430AC9620D149Bab` |
+| Contract | Address | QMS Testnet |
+|---|---|---|
+| ML-DSA-44 verifier | `0x4AA4395406c2e388d28a65e9F9A88E8D08786D59` | [verified source](https://testnet.qmsscan.io/address/0x4AA4395406c2e388d28a65e9F9A88E8D08786D59) |
+| QDayVaultFactory | `0xb21681700121d9Eb2c0eeC36430AC9620D149Bab` | [verified source](https://testnet.qmsscan.io/address/0xb21681700121d9Eb2c0eeC36430AC9620D149Bab) |
+
+The verifier calls a Keccak-f[1600] helper deployed as raw code at `0x12BA107125efcD2fF65c638d20f2fc3a38573ef6`; the verifier checks its code hash on every call. Deployment transactions are recorded in [`deployments/qms-testnet.json`](deployments/qms-testnet.json).
 
 Every vault has the same runtime code, so `qday check-vault` recognises a genuine vault by its code hash alone. The addresses and hashes live in [`cli/src/constants.json`](cli/src/constants.json) and the tests reproduce each one from source.
 
@@ -78,17 +80,24 @@ forge script script/DeployCore.s.sol --rpc-url <url> --account <name> --broadcas
 
 The deploy script checks the CREATE2 deployer's code, and the verifier's and factory's addresses and code, before it reports success, also when the contracts were already deployed.
 
-## Q-Day Challenge (planned)
+## Q-Day Challenge
 
-A vault on QMS Testnet whose ECDSA private key is published. It simulates the day a quantum computer breaks ECDSA. If you can withdraw the funds with the ECDSA key alone, they are yours.
+A funded vault on QMS Testnet whose **ECDSA private key is published**, as if a quantum computer had broken it. Move any QMS out of it and it is yours. Details, the key and how to check the vault yourself: [challenge/README.md](challenge/README.md).
+
+| | |
+|---|---|
+| Vault | [`0xBC5c1623aa0b563c449c6fD36bc94aec6E5B0912`](https://testnet.qmsscan.io/address/0xBC5c1623aa0b563c449c6fD36bc94aec6E5B0912) |
+| Prize | 10 QMS (testnet), open until 31 January 2027 |
+| Genuine two-key withdrawal | [`0xdb24b664…6de7`](https://testnet.qmsscan.io/tx/0xdb24b6642cb9875d90d29715e7df188611ca6145d747250feb2e86e59ea86de7) |
+| Attack with the ECDSA key alone, rejected | [`0x25f67b38…3a3e`](https://testnet.qmsscan.io/tx/0x25f67b38812acc1c13f85165d2de00510178b49f9d368cc0d50c77bfa6713a3e) (`BadMldsaSignature`) |
 
 ## Roadmap
 
 - [x] ML-DSA-44 verifier integrated, NIST ACVP vectors passing
 - [x] Vault and factory contracts with tests
 - [x] CLI: key generation, key validation, vault checks, signing
-- [ ] Deployed and verified on QMS Testnet
-- [ ] Q-Day Challenge vault
+- [x] Deployed and verified on QMS Testnet
+- [x] Q-Day Challenge vault
 - [ ] Session keys for AI agents, granted and revoked with the post-quantum key
 
 ## Build and test

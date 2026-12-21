@@ -1,0 +1,31 @@
+{
+  "network": "QMS Testnet 2",
+  "chainId": 19480,
+  "explorer": "https://testnet.qmsscan.io",
+  "create2Deployer": "0x4e59b44847b379578588920cA78FbF26c0B4956C",
+  "contracts": {
+    "keccakF1600Helper": {
+      "address": "0x12BA107125efcD2fF65c638d20f2fc3a38573ef6",
+      "deployTx": "0x53055aaf399339a79f1da7a3d3eb4b0bffb633c2a089e6316bd7de6f4ac8d1d5"
+    },
+    "mldsa44Verifier": {
+      "address": "0x4AA4395406c2e388d28a65e9F9A88E8D08786D59",
+      "deployTx": "0x60f9315689bbba29b41512e8d01d746466fa65ef7b5e0b476a1cc2080b80341d"
+    },
+    "qdayVaultFactory": {
+      "address": "0xb21681700121d9Eb2c0eeC36430AC9620D149Bab",
+      "deployTx": "0x9d809db771bec32feed3c6a8ba55f25d980416bd0accb45f3b4167862fed589d"
+    }
+  },
+  "challenge": {
+    "vault": "0xBC5c1623aa0b563c449c6fD36bc94aec6E5B0912",
+    "ecdsaSigner": "0x6276BC8DfCBF346771A86241d3A83B6c5C104D44",
+    "pkBlob": "0xDE9ac6aB86300dA09A2A66269fD39AEf650C839d",
+    "pkBlobCodehash": "0xb9a332cb61f55c9bb2ff96b1159a01870d725b902ae237cca9b15accde967012",
+    "salt": "keccak256(\"qday-challenge-1\") = 0xb49620735fabd1c5119899c7a823260e1d80a44f4a0749da119af5f47c362e72",
+    "registerKeyTx": "0x4d0ed43d3d5a9ebb1d23300e03d89e2b4f0a3ada553cb8f88230398d7e8ee0ff",
+    "createVaultTx": "0xae8fa909f45c586a93eee33f32063cbff61fed2f7ae6c6a8fc15f3f3bcab087d",
+    "firstWithdrawalTx": "0xdb24b6642cb9875d90d29715e7df188611ca6145d747250feb2e86e59ea86de7",
+    "rejectedQDayAttackTx": "0x25f67b38812acc1c13f85165d2de00510178b49f9d368cc0d50c77bfa6713a3e"
+  }
+}

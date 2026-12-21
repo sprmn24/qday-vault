@@ -40,13 +40,18 @@ only public data:
 git clone --recursive https://github.com/sprmn24/qday-vault.git && cd qday-vault
 npm --prefix cli ci
 node cli/bin/qday.mjs check-vault --vault 0xBC5c1623aa0b563c449c6fD36bc94aec6E5B0912 \
-  --rpc https://rpc.testnet.qms.finance --public-key challenge/mldsa.pub
+  --rpc https://rpc.testnet.qms.finance --public-key challenge/mldsa.pub \
+  --ecdsa-address 0x6276BC8DfCBF346771A86241d3A83B6c5C104D44 \
+  --salt 0xb49620735fabd1c5119899c7a823260e1d80a44f4a0749da119af5f47c362e72
 ```
 
-Expected: 6 checks pass and the seed binding is skipped, because only the
-owner has the seed. The checks confirm the vault runs the genuine vault code,
-uses the pinned verifier, and that its key blob is exactly `prepare(pk)` for
-the published public key, which passes the centred-lift floor.
+Expected: 10 checks pass and the seed binding is skipped, because only the
+owner has the seed. The checks confirm that the vault runs the genuine vault
+code and uses the pinned verifier; that its ECDSA signer is the published
+address; that its key blob is exactly `prepare(pk)` for the published public
+key, which passes the centred-lift floor; and that the pinned factory created
+it with these keys and the salt `keccak256("qday-challenge-1")`, so its
+storage was set by the vault's own constructor.
 
 ## Rules
 

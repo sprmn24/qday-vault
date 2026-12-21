@@ -7,8 +7,10 @@ verifier at `cca262b`. This file records each finding and how it was handled.
 
 No path was found that moves funds or changes vault state with the ECDSA key
 alone in a correctly set-up vault. Replay (nonce, vault, chain), signature
-malleability for both schemes, reentrancy, front-running, CREATE2 address
-squatting and gas-limit tricks were reviewed with no finding.
+malleability for both schemes, reentrancy, front-running and CREATE2 address
+squatting were reviewed with no finding. A later review found that the
+submitter's choice of gas limit can degrade an operation whose target tolerates
+a failed sub-call (QV-01 below); it cannot move value without both keys.
 
 The open risks were about **set-up**: the vault did not itself prove that it
 uses the genuine verifier and a genuine, validated key. Those are fixed below
@@ -22,12 +24,12 @@ or moved to explicit client-side checks.
 | QDV-02 | High | The verifier was any contract with code | **Fixed.** The verifier is deployed through the standard CREATE2 deployer, so its address and runtime are the same on every chain that has that deployer. The vault pins both as constants and re-checks the code hash before every verification. A test reproduces the address from source. |
 | QDV-03 | Medium | The JavaScript digest code accepted imprecise numbers and malformed addresses | **Fixed.** Strict parsing: unsafe JavaScript numbers, empty strings, non-20-byte addresses and odd-length hex now throw. Unit tests cover each case and pin a digest computed independently with `cast`. |
 | QDV-04 | Low | A token returning `false` let a signed call consume its nonce without transferring | **Fixed.** New `transferToken`, callable only through `execute`, reverts unless the token reports success; it also supports tokens that return nothing. Raw calls keep EVM semantics, documented and tested. |
-| QDV-05 | Low | Factory lookups could mislead a funder | **Fixed and documented.** `vaultAddress` reverts for arguments no vault can be created with. `createVault` documents that a returned vault may have rotated keys; clients must read live keys before funding. |
+| QDV-05 | Low | Factory lookups could mislead a funder | **Fixed and documented.** `vaultAddress` reverts for a zero signer, a zero or empty-code hash, and a deployed blob whose code hash differs. It still returns a prediction when the verifier or the blob is not deployed yet, as its NatSpec states. `createVault` documents that a returned vault may have rotated keys; clients must read live keys before funding. |
 | QDV-06 | Informational | Restoring an earlier key pair could revive an operation signed in advance | **Fixed.** Every operation now signs a `keyEpoch` that increases on each rotation. |
 | QDV-07 | Informational | Token allowances granted earlier survive key publication and rotation | **Documented.** The challenge vault is created fresh and never grants allowances. |
 
-The review also listed properties that were claimed but not tested. All of
-them now have tests, most importantly the published-key cases: with the ECDSA
+The review also listed properties that were claimed but not tested. Those
+now have tests, most importantly the published-key cases: with the ECDSA
 key known, re-signing a changed `to`, `value`, `data`, `deadline`, nonce,
 vault or chain does not let a genuine ML-DSA-44 signature carry over.
 
@@ -77,10 +79,48 @@ A separate review of the CLI, deploy script and end-to-end script (commits
 | CLI-02 | High | Suggested shell commands interpolated unquoted paths | Every path in a suggested command is shell-quoted. |
 | CLI-03 | High | One unverified node controlled the checks and the signing domain | The expected chain ID is required (19480 by default) and all state is read at one block. The remaining trust in the node is documented. |
 | CLI-04 | Medium | Owner checks could pass with key material missing | Owner mode fails when any key file is missing; public mode reports skipped checks as SKIP; the vault's blob is compared with `prepare(pk)` byte for byte. Tested. |
-| CLI-05 | Medium | Key generation could leave a partial directory | Keys are written to a private temporary directory and moved into place in one step; any existing path, even an empty directory, is refused. Tested. |
+| CLI-05 | Medium | Key generation could leave a partial directory | Any existing path, even an empty directory, is refused, and a failure removes what was written. Tested. The final review found a narrow race in the first fix (QV-06); `keygen` now creates the directory itself, which fails atomically if anything exists. |
 | CLI-06 | Medium | `sign --out` could overwrite key files | Output files are created exclusively with mode 0600. Tested. |
 | CLI-07 | Medium | `--allow-key-mismatch` could release a usable ML-DSA-44 signature | The option is removed; the end-to-end attack calldata is built by a separate test harness. Tested. |
 | CLI-08 | Medium | External ECDSA signing used a moving deadline and accepted high `s` | A typed-data flow with a fixed `--deadline`; external signatures are fully validated before any ML-DSA-44 signature is made. Tested end to end with `cast` as the wallet. |
 | CLI-09 | Medium | Publishing challenge files could include the seed | `.gitignore` excludes key files; the README lists which files may be published. |
-| CLI-10 | Medium | The deploy script did not check the factory | The CREATE2 deployer's code and the factory's address and code are checked, also for an existing deployment. Tested. |
+| CLI-10 | Medium | The deploy script did not check the factory | The CREATE2 deployer's code and the factory's address and code are checked, also for an existing deployment. The refusal of a non-standard deployer is tested. These checks run in forge's simulation, so `qday check-deployment` repeats them against the chain (QV-05). |
 | CLI-11 | Low | The end-to-end script could talk to a node already on its port | It refuses an occupied port, binds to loopback, and fails if the local node does not start. |
+
+## Final review
+
+An independent final review of the whole repository at `1e03185`, including
+the live challenge vault, concluded that the Q-Day property holds: with the
+published ECDSA key, all public data and the genuine withdrawal's signatures,
+no one can move value, rotate keys or change any other state of the vault
+without a new valid ML-DSA-44 signature. It rests on the verifier being sound,
+the ML-DSA-44 key being generated honestly and kept secret, and that key being
+used for this vault only.
+
+The review reproduced the challenge vault's address, blob and signer from the
+committed files, ran the attack and a direct `rotateKeys` against a local
+replica (both rejected), tried 21 structured re-encodings and 448 hint-byte
+mutations of the genuine ML-DSA-44 signature (all rejected), and found no
+Critical, High or Medium issue.
+
+| ID | Severity | Finding | Resolution |
+|---|---|---|---|
+| QV-01 | Low | The submitter chooses the gas, so a target that tolerates a failed sub-call can succeed without doing its work, using the nonce | **Documented.** Fixing it needs a signed gas field, which changes the vault code; the deployed vaults keep the current code. Native transfers and the vault's own functions are not affected. A test shows the behaviour and the README describes it as a known limitation. |
+| QV-02 | Low | `check-vault` trusted the code hash, but the genuine code can be placed elsewhere with forged storage, for example a zero ECDSA signer | **Fixed in the CLI.** `check-vault` also requires a non-zero signer and a 20,545-byte blob with the 0x00 prefix, compares the signer with `--ecdsa-address` in public mode, and with `--salt` checks that the pinned factory created the vault. The end-to-end run builds such a forged contract and shows it refused. A contract-side check (reject a recovered zero address) is noted for the next version. |
+| QV-03 | Low | Owners who sign ECDSA in a wallet could not run `check-vault --dir`, and the public check never compared the ECDSA signer | **Fixed.** Without `ecdsa.key`, the signer is compared with `public.json`; public mode takes `--ecdsa-address`. Tested end to end. |
+| QV-04 | Low | The pinned code hashes depended on forge adding a remapping automatically | **Fixed.** All remappings are declared and auto-detection is off; the pins are unchanged. CI pins the Foundry nightly. |
+| QV-05 | Info | The deploy script's checks ran only in simulation | **Fixed.** `qday check-deployment` checks the chain; the end-to-end run uses it. |
+| QV-06 | Info | `keygen` could replace an empty directory created during the run | **Fixed.** `keygen` creates the directory with `mkdir`, which fails if anything exists. |
+| QV-07 | Info | Addresses were accepted in any case without a checksum check | **Fixed.** Mixed-case addresses must be valid EIP-55. Tested. |
+| QV-08 | Info | `sign` would sign a key rotation without validating the new key | **Fixed.** A rotation is only signed with `--new-dir`; the new key must pass every owner check and match the calldata's signer, blob address and hash, and the blob must be deployed. Tested end to end, including a live rotation. |
+| QV-09 | Info | A lying node could get the owner to sign for a future nonce | **Mitigated.** `--nonce` and `--key-epoch` refuse to sign unless the node reports exactly those values; plain `http://` is refused for remote nodes. The remaining trust is documented. |
+| QV-10 | Info | The verifier is unaudited and its Keccak helper core has no published generator | **Documented** in the README's Security section. Pinning by code hash proves the code never changes, not that it is correct. |
+| QV-11 | Info | `ffi` was on for deployment; CI used a floating nightly and actions pinned by tag | **Fixed.** Deployment runs with `FOUNDRY_FFI=false`; CI pins the Foundry nightly and every action by commit SHA, with read-only permissions. |
+
+It also listed documentation that overstated what was tested or checked. The
+README and the challenge page were corrected, and the gaps it named now have
+tests: malformed ECDSA signatures (`v` outside 27 and 28, `r = 0`), a call to
+the vault's own `execute`, two operations in one transaction, deposits with a
+2,300 gas stipend, unknown selectors, the degenerate-key window and the floor
+boundary, the public check of a vault, the wallet signing flow without
+`ecdsa.key`, and the on-chain deployment check.

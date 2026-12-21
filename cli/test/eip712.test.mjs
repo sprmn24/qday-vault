@@ -33,7 +33,7 @@ test('every field changes the digest', () => {
   const changes = {
     chainId: 1,
     vault: '0x2222222222222222222222222222222222222222',
-    to: '0x00000000000000000000000000000000DeaDBeeF'.replace('F', '0'),
+    to: '0x00000000000000000000000000000000deadbee0',
     value: 1,
     data: '0x',
     nonce: 8,

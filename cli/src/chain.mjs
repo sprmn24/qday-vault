@@ -17,7 +17,20 @@ export const EMPTY_CODEHASH = bytesToHex(keccak_256(new Uint8Array(0)));
  */
 export class Rpc {
   constructor(url) {
-    if (!/^https?:\/\//.test(url ?? '')) throw new TypeError(`rpc: expected an http(s) URL, got ${JSON.stringify(url)}`);
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch {
+      throw new TypeError(`rpc: expected an http(s) URL, got ${JSON.stringify(url)}`);
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      throw new TypeError(`rpc: expected an http(s) URL, got ${JSON.stringify(url)}`);
+    }
+    // Plain http is only accepted for a node on this machine: anything else
+    // could be intercepted and made to report a different state.
+    if (parsed.protocol === 'http:' && !['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname)) {
+      throw new TypeError(`rpc: plain http is only accepted for a local node; use https for ${parsed.host}`);
+    }
     this.url = url;
     this.id = 0;
   }

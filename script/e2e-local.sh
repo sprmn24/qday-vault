@@ -38,10 +38,12 @@ step() { printf '\n== %s\n' "$*"; }
 codehash() { cast keccak "$(cast code "$1" --rpc-url "$RPC")"; }
 
 step "deploy verifier and factory"
-forge script script/DeployCore.s.sol --rpc-url "$RPC" --private-key "$FUNDER_KEY" --broadcast >/dev/null
+FOUNDRY_FFI=false forge script script/DeployCore.s.sol --rpc-url "$RPC" --private-key "$FUNDER_KEY" --broadcast >/dev/null
 FACTORY=$(const factory)
 [ "$(codehash "$FACTORY")" = "$(const factoryCodehash)" ] || { echo "factory code differs" >&2; exit 1; }
 [ "$(codehash "$(const verifier)")" = "$(const verifierCodehash)" ] || { echo "verifier code differs" >&2; exit 1; }
+# The deploy script's own checks run in simulation; this re-checks the chain.
+$QDAY check-deployment --rpc "$RPC" --chain-id "$CHAIN_ID"
 
 step "generate owner keys"
 $QDAY keygen --out "$WORK/owner" >/dev/null
@@ -60,7 +62,12 @@ cast send "$VAULT" --value 5ether --rpc-url "$RPC" --private-key "$FUNDER_KEY" >
 echo "vault $VAULT"
 
 step "check the vault and the key"
-$QDAY check-vault --vault "$VAULT" --rpc "$RPC" --chain-id "$CHAIN_ID" --dir "$WORK/owner"
+$QDAY check-vault --vault "$VAULT" --rpc "$RPC" --chain-id "$CHAIN_ID" --dir "$WORK/owner" --salt "$SALT"
+# Public mode, exactly as the challenge page asks: everything passes except the seed binding.
+$QDAY check-vault --vault "$VAULT" --rpc "$RPC" --chain-id "$CHAIN_ID" --public-key "$WORK/owner/mldsa.pub" \
+  --ecdsa-address "$OWNER_ADDR" --salt "$SALT" | tee "$WORK/public-vault.log"
+grep -q '^OK: .* 0 failed, 1 skipped$' "$WORK/public-vault.log" && grep -q '^SKIP  seed binding' "$WORK/public-vault.log" \
+  || { echo "public vault check must pass with only the seed binding skipped" >&2; exit 1; }
 $QDAY check-key --public-key "$WORK/owner/mldsa.pub" --blob-address "$BLOB" --rpc "$RPC" --chain-id "$CHAIN_ID" | tee "$WORK/public-check.log"
 grep -q '^SKIP  seed binding' "$WORK/public-check.log" || { echo "public check must mark the seed binding as skipped" >&2; exit 1; }
 $QDAY check-vault --vault "$VAULT" --rpc "$RPC" --chain-id "$CHAIN_ID" | grep -q '^SKIP  key checks' \
@@ -79,11 +86,16 @@ cast send "$VAULT" "$(cat "$WORK/withdraw.calldata")" --rpc-url "$RPC" --private
 [ "$(cast balance "$RECIPIENT" --rpc-url "$RPC")" = "1000000000000000000" ] || { echo "withdrawal did not arrive" >&2; exit 1; }
 echo "recipient received 1 ether"
 
-step "withdraw 0.5 ether with the ECDSA half signed externally (EIP-712 typed data)"
+step "withdraw 0.5 ether with the ECDSA half signed in a wallet (no ecdsa.key in the key directory)"
+mkdir -m 700 "$WORK/wallet-owner"
+cp "$WORK/owner/"{mldsa.seed,mldsa.pub,blob.hex,public.json} "$WORK/wallet-owner/"
+$QDAY check-vault --vault "$VAULT" --rpc "$RPC" --chain-id "$CHAIN_ID" --dir "$WORK/wallet-owner" | tee "$WORK/wallet-check.log"
+grep -q "^PASS  vault's ECDSA signer is $OWNER_ADDR (public.json)" "$WORK/wallet-check.log" \
+  || { echo "owner check without ecdsa.key must compare the signer from public.json" >&2; exit 1; }
 DEADLINE=$(( $(date +%s) + 3600 ))
-SIGN_ARGS=(--vault "$VAULT" --rpc "$RPC" --chain-id "$CHAIN_ID" --dir "$WORK/owner" --to "$RECIPIENT" --value-ether 0.5 --deadline "$DEADLINE")
+SIGN_ARGS=(--vault "$VAULT" --rpc "$RPC" --chain-id "$CHAIN_ID" --dir "$WORK/wallet-owner" --to "$RECIPIENT" --value-ether 0.5 --deadline "$DEADLINE")
 $QDAY sign "${SIGN_ARGS[@]}" --typed-data >"$WORK/typed.json" 2>/dev/null
-# cast is an independent EIP-712 implementation, standing in for a wallet.
+# cast is an independent EIP-712 implementation, standing in for the wallet that holds the ECDSA key.
 EXT_SIG=$(cast wallet sign --data --from-file "$WORK/typed.json" --private-key "$(cat "$WORK/owner/ecdsa.key")")
 $QDAY sign "${SIGN_ARGS[@]}" --ecdsa-signature "$EXT_SIG" --out "$WORK/external.calldata" >/dev/null 2>&1
 cast send "$VAULT" "$(cat "$WORK/external.calldata")" --rpc-url "$RPC" --private-key "$FUNDER_KEY" >/dev/null
@@ -102,5 +114,46 @@ grep -q -i -E "BadMldsaSignature|${BAD_MLDSA}" "$WORK/attack.log" || { echo "une
 echo "attack rejected by the vault: BadMldsaSignature"
 [ "$(cast balance "$VAULT" --rpc-url "$RPC")" = "3500000000000000000" ] || { echo "vault balance changed" >&2; exit 1; }
 echo "vault still holds 3.5 ether"
+
+step "a contract with the genuine code but forged storage is not reported as a genuine vault"
+VAULT_CODE=$(cast code "$VAULT" --rpc-url "$RPC")
+FAKE=0x00000000000000000000000000000000000fa4e1
+cast rpc anvil_setCode "$FAKE" "$VAULT_CODE" --rpc-url "$RPC" >/dev/null
+cast rpc anvil_setStorageAt "$FAKE" 0x1 "$(cast to-uint256 "$BLOB")" --rpc-url "$RPC" >/dev/null
+cast rpc anvil_setStorageAt "$FAKE" 0x2 "$BLOB_HASH" --rpc-url "$RPC" >/dev/null
+# Slot 0 (ecdsaSigner) stays zero: the constructor would have refused that.
+FAKE_ARGS=(--vault "$FAKE" --rpc "$RPC" --chain-id "$CHAIN_ID" --public-key "$WORK/owner/mldsa.pub" --ecdsa-address "$OWNER_ADDR" --salt "$SALT")
+if $QDAY check-vault "${FAKE_ARGS[@]}" >"$WORK/fake.log"; then cat "$WORK/fake.log" >&2; echo "forged vault passed" >&2; exit 1; fi
+grep -q '^FAIL  vault has a non-zero ECDSA signer' "$WORK/fake.log" || { cat "$WORK/fake.log" >&2; exit 1; }
+# With the owner's signer written in as well, only the factory provenance check can tell.
+cast rpc anvil_setStorageAt "$FAKE" 0x0 "$(cast to-uint256 "$OWNER_ADDR")" --rpc-url "$RPC" >/dev/null
+if $QDAY check-vault "${FAKE_ARGS[@]}" >"$WORK/fake.log"; then cat "$WORK/fake.log" >&2; echo "forged vault passed" >&2; exit 1; fi
+grep -q '^FAIL  pinned factory .* created this vault' "$WORK/fake.log" || { cat "$WORK/fake.log" >&2; exit 1; }
+echo "forged vault refused: zero signer, then factory provenance"
+
+step "rotate both keys"
+$QDAY keygen --out "$WORK/next" >/dev/null
+NEXT_ADDR=$(node -p "require('$WORK/next/public.json').ecdsaAddress")
+NEXT_BLOB=$(node -p "require('$WORK/next/public.json').blobAddress")
+NEXT_HASH=$(node -p "require('$WORK/next/public.json').blobCodehash")
+cast send "$FACTORY" "registerKey(bytes,bytes)" "$(cat "$WORK/next/mldsa.pub")" "$(cat "$WORK/next/blob.hex")" \
+  --rpc-url "$RPC" --private-key "$FUNDER_KEY" >/dev/null
+ROTATE=$(cast calldata "rotateKeys(address,address,bytes32)" "$NEXT_ADDR" "$NEXT_BLOB" "$NEXT_HASH")
+ROT_ARGS=(--vault "$VAULT" --rpc "$RPC" --chain-id "$CHAIN_ID" --dir "$WORK/owner" --to "$VAULT" --data "$ROTATE")
+if $QDAY sign "${ROT_ARGS[@]}" >/dev/null 2>&1; then echo "rotation signed without --new-dir" >&2; exit 1; fi
+if $QDAY sign "${ROT_ARGS[@]}" --new-dir "$WORK/attacker" >/dev/null 2>&1; then echo "rotation signed for a key that is not in the calldata" >&2; exit 1; fi
+if $QDAY sign "${ROT_ARGS[@]}" --new-dir "$WORK/next" --nonce 7 >/dev/null 2>&1; then echo "signed despite a nonce mismatch" >&2; exit 1; fi
+$QDAY sign "${ROT_ARGS[@]}" --new-dir "$WORK/next" --nonce 2 --key-epoch 0 --out "$WORK/rotate.calldata" >/dev/null 2>&1
+cast send "$VAULT" "$(cat "$WORK/rotate.calldata")" --rpc-url "$RPC" --private-key "$FUNDER_KEY" >/dev/null
+[ "$(cast call "$VAULT" "keyEpoch()(uint256)" --rpc-url "$RPC")" = "1" ] || { echo "key epoch did not advance" >&2; exit 1; }
+$QDAY check-vault --vault "$VAULT" --rpc "$RPC" --chain-id "$CHAIN_ID" --dir "$WORK/next" >/dev/null
+if $QDAY check-vault --vault "$VAULT" --rpc "$RPC" --chain-id "$CHAIN_ID" --dir "$WORK/owner" >/dev/null; then
+  echo "old keys still pass after rotation" >&2; exit 1
+fi
+$QDAY sign --vault "$VAULT" --rpc "$RPC" --chain-id "$CHAIN_ID" --dir "$WORK/next" --to "$RECIPIENT" \
+  --value-ether 0.5 --out "$WORK/after-rotation.calldata" >/dev/null 2>&1
+cast send "$VAULT" "$(cat "$WORK/after-rotation.calldata")" --rpc-url "$RPC" --private-key "$FUNDER_KEY" >/dev/null
+[ "$(cast balance "$VAULT" --rpc-url "$RPC")" = "3000000000000000000" ] || { echo "withdrawal with the new keys failed" >&2; exit 1; }
+echo "rotated; the new keys withdraw and the old ones no longer match"
 
 step "all end-to-end checks passed"

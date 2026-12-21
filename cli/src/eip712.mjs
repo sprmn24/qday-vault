@@ -46,12 +46,31 @@ export function toUint256(value, name = 'value') {
   return v;
 }
 
-/** Parses a 20-byte 0x-hex address. Any letter case is accepted. */
+/**
+ * Parses a 20-byte 0x-hex address. All-lowercase and all-uppercase input is
+ * accepted as is; mixed case must be a valid EIP-55 checksum, so a typo in a
+ * checksummed address is caught instead of silently used.
+ */
 export function toAddress(value, name = 'address') {
   if (typeof value !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(value)) {
     throw new TypeError(`${name}: expected a 20-byte 0x-hex address, got ${JSON.stringify(String(value))}`);
   }
+  const hex = value.slice(2);
+  if (hex !== hex.toLowerCase() && hex !== hex.toUpperCase() && checksum(hex.toLowerCase()) !== hex) {
+    throw new TypeError(`${name}: ${value} has an invalid EIP-55 checksum`);
+  }
   return BigInt(value);
+}
+
+/** EIP-55 mixed-case form of 40 lowercase hex characters (without 0x). */
+function checksum(lower) {
+  const hash = keccak_256(utf8(lower));
+  let out = '';
+  for (let i = 0; i < 40; i++) {
+    const nibble = (hash[i >> 1] >> (i % 2 ? 0 : 4)) & 0xf;
+    out += nibble >= 8 ? lower[i].toUpperCase() : lower[i];
+  }
+  return out;
 }
 
 /** 32-byte big-endian word. */

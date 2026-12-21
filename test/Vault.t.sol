@@ -76,6 +76,38 @@ contract Reenterer {
     }
 }
 
+/// Submits two signed operations in one transaction.
+contract Batcher {
+    function both(QDayVault vault, address to, uint256 deadline, bytes[4] calldata sigs) external {
+        vault.execute(to, 1 ether, "", deadline, sigs[0], sigs[1]);
+        vault.execute(to, 1 ether, "", deadline, sigs[2], sigs[3]);
+    }
+}
+
+/// Needs a lot of gas for its work, as some real targets do.
+contract Heavy {
+    bool public done;
+
+    function work() external {
+        require(gasleft() >= 1_900_000, "starved");
+        done = true;
+    }
+}
+
+/// Swallows the failure of a sub-call, like a multicall with allowFailure.
+contract Tolerant {
+    Heavy public immutable heavy;
+
+    constructor(Heavy h) {
+        heavy = h;
+    }
+
+    fallback() external {
+        (bool ok,) = address(heavy).call(abi.encodeCall(Heavy.work, ()));
+        ok; // deliberately ignored
+    }
+}
+
 /// A verifier that accepts everything. Used to show the vault refuses it.
 contract AcceptAllVerifier {
     function verify(address, bytes calldata, bytes calldata) external pure returns (bool) {
@@ -192,6 +224,13 @@ contract VaultTest is MLDSADeployer {
         vm.deal(address(this), 1 ether);
         (bool ok,) = address(vault).call{value: 1 ether}("");
         assertTrue(ok);
+        assertEq(address(vault).balance, 11 ether);
+    }
+
+    /// Contracts that pay with transfer() forward only a 2,300 gas stipend.
+    function test_acceptsDepositsWithTransferStipend() public {
+        vm.deal(address(this), 1 ether);
+        payable(address(vault)).transfer(1 ether);
         assertEq(address(vault).balance, 11 ether);
     }
 
@@ -395,6 +434,27 @@ contract VaultTest is MLDSADeployer {
         vault.execute(op.to, op.value, op.data, op.deadline, abi.encodePacked(e, uint8(0)), m);
     }
 
+    function test_badEcdsaVRejected() public {
+        Op memory op = _op(recipient, 1 ether, "");
+        (bytes memory e, bytes memory m) = _sign("key-a", OWNER_KEY, vault, op, 0);
+        uint8[4] memory bad = [uint8(0), 1, 26, 29];
+        for (uint256 i; i < bad.length; i++) {
+            e[64] = bytes1(bad[i]);
+            vm.expectRevert(QDayVault.BadEcdsaSignature.selector);
+            vault.execute(op.to, op.value, op.data, op.deadline, e, m);
+        }
+    }
+
+    function test_zeroREcdsaRejected() public {
+        Op memory op = _op(recipient, 1 ether, "");
+        (bytes memory e, bytes memory m) = _sign("key-a", OWNER_KEY, vault, op, 0);
+        for (uint256 i; i < 32; i++) {
+            e[i] = 0;
+        }
+        vm.expectRevert(QDayVault.BadEcdsaSignature.selector);
+        vault.execute(op.to, op.value, op.data, op.deadline, e, m);
+    }
+
     // ------------------------------------------------------------ execution
 
     function test_failedCallRevertsAndKeepsNonce() public {
@@ -431,6 +491,52 @@ contract VaultTest is MLDSADeployer {
             abi.encodeWithSelector(QDayVault.CallFailed.selector, abi.encodeWithSelector(QDayVault.Reentrancy.selector))
         );
         vault.execute(op.to, op.value, op.data, op.deadline, e, m);
+    }
+
+    function test_selfCallToExecuteBlocked() public {
+        // An operation whose target is the vault's own execute() hits the lock.
+        bytes memory inner = abi.encodeCall(QDayVault.execute, (recipient, 1 ether, "", type(uint256).max, "", ""));
+        Op memory op = _op(address(vault), 0, inner);
+        (bytes memory e, bytes memory m) = _sign("key-a", OWNER_KEY, vault, op, 0);
+        vm.expectRevert(
+            abi.encodeWithSelector(QDayVault.CallFailed.selector, abi.encodeWithSelector(QDayVault.Reentrancy.selector))
+        );
+        vault.execute(op.to, op.value, op.data, op.deadline, e, m);
+    }
+
+    /// The transient lock is released after each operation, so two signed
+    /// operations can be submitted in one transaction.
+    function test_twoOperationsInOneTransaction() public {
+        Op memory op = _op(recipient, 1 ether, "");
+        (bytes memory e0, bytes memory m0) = _sign("key-a", OWNER_KEY, vault, op, 0);
+        (bytes memory e1, bytes memory m1) = _sign("key-a", OWNER_KEY, vault, op, 1);
+        new Batcher().both(vault, recipient, op.deadline, [e0, m0, e1, m1]);
+        assertEq(recipient.balance, 2 ether);
+        assertEq(vault.nonce(), 2);
+    }
+
+    function test_unknownSelectorReverts() public {
+        vm.deal(address(this), 1 ether);
+        (bool ok,) = address(vault).call(hex"deadbeef");
+        assertFalse(ok, "unknown selector");
+        (ok,) = address(vault).call{value: 1 ether}(hex"deadbeef");
+        assertFalse(ok, "unknown selector with value");
+        assertEq(address(vault).balance, 10 ether);
+    }
+
+    /// Documents a known limitation: the signed operation has no gas field,
+    /// so whoever submits it chooses the gas. A target that tolerates a failed
+    /// sub-call can then succeed without doing its work, and the nonce is used.
+    /// Native transfers to accounts and the vault's own functions are not
+    /// affected; see the README.
+    function test_knownLimitation_submitterChoosesGas() public {
+        Heavy heavy = new Heavy();
+        Tolerant target = new Tolerant(heavy);
+        Op memory op = _op(address(target), 0, "");
+        (bytes memory e, bytes memory m) = _sign("key-a", OWNER_KEY, vault, op, 0);
+        vault.execute{gas: 3_000_000}(op.to, op.value, op.data, op.deadline, e, m);
+        assertEq(vault.nonce(), 1);
+        assertFalse(heavy.done(), "sub-call ran out of gas");
     }
 
     // ------------------------------------------------------------ key blobs

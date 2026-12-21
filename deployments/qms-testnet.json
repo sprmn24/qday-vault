@@ -3,6 +3,14 @@
   "chainId": 19480,
   "explorer": "https://testnet.qmsscan.io",
   "create2Deployer": "0x4e59b44847b379578588920cA78FbF26c0B4956C",
+  "build": {
+    "solc": "0.8.30",
+    "evmVersion": "osaka",
+    "optimizerRuns": 10000,
+    "viaIR": true,
+    "foundry": "nightly-5e88010a83d1b87b8f4d13058e42a2949d3e9dc0",
+    "note": "Code hashes depend on contract metadata; test/Deployment.t.sol reproduces every pinned value with this toolchain and foundry.toml."
+  },
   "contracts": {
     "keccakF1600Helper": {
       "address": "0x12BA107125efcD2fF65c638d20f2fc3a38573ef6",

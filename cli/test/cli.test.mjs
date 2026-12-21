@@ -2,10 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { keccak_256 } from '@noble/hashes/sha3.js';
-import { bytesToHex, hexToBytes } from '../src/eip712.mjs';
+import { bytesToHex, hexToBytes, toAddress } from '../src/eip712.mjs';
 import * as mldsa from '../src/mldsa.mjs';
 import * as ecdsa from '../src/ecdsa.mjs';
-import { blobAddress, encodeExecute, selector } from '../src/chain.mjs';
+import { Rpc, blobAddress, encodeExecute, selector } from '../src/chain.mjs';
 
 const fixtures = JSON.parse(readFileSync(new URL('../../test/fixtures/mldsa44.json', import.meta.url)));
 const fixtureBlobA = hexToBytes('0x' + readFileSync(new URL('../../test/fixtures/key-a.blob.hex', import.meta.url), 'utf8').trim());
@@ -46,6 +46,40 @@ test('the centred-lift floor refuses the degenerate keys from SAFETY.md', () => 
   const maximal = new Uint8Array(1312).fill(0xff);
   maximal.set(rho, 0);
   assert.ok(!mldsa.centredLiftFloor(maximal).ok);
+});
+
+test('the centred-lift floor refuses mixed keys from the small window and holds its 512 boundary', () => {
+  const rho = publicKeyA.subarray(0, 32);
+  const small = [...Array(12).keys(), ...Array.from({ length: 12 }, (_, i) => 1012 + i)];
+  const large = 512;
+  for (const v of small) {
+    assert.ok(!mldsa.centredLiftFloor(mldsa.encodeT1(rho, new Array(1024).fill(v))).ok, `t1 = ${v}`);
+  }
+  // Every coefficient drawn from the small window, in a repeating mix.
+  const mixed = Array.from({ length: 1024 }, (_, i) => small[(i * 7) % small.length]);
+  assert.equal(mldsa.centredLiftFloor(mldsa.encodeT1(rho, mixed)).large, 0);
+  // Exactly at the floor: 512 large coefficients pass, 511 do not.
+  const withLarge = (n) => Array.from({ length: 1024 }, (_, i) => (i < n ? large : small[i % small.length]));
+  assert.deepEqual(mldsa.centredLiftFloor(mldsa.encodeT1(rho, withLarge(512))), { large: 512, total: 1024, ok: true });
+  assert.deepEqual(mldsa.centredLiftFloor(mldsa.encodeT1(rho, withLarge(511))), { large: 511, total: 1024, ok: false });
+});
+
+test('addresses: mixed case must be a valid EIP-55 checksum', () => {
+  const good = '0x6276BC8DfCBF346771A86241d3A83B6c5C104D44';
+  assert.equal(toAddress(good), BigInt(good));
+  assert.equal(toAddress(good.toLowerCase()), BigInt(good));
+  assert.equal(toAddress('0x' + good.slice(2).toUpperCase()), BigInt(good));
+  assert.throws(() => toAddress('0x6276BC8DfCBF346771A86241d3A83B6c5C104D45'), /EIP-55/);
+  assert.throws(() => toAddress('0x6276bC8DfCBF346771A86241d3A83B6c5C104D44'), /EIP-55/);
+});
+
+test('plain http is refused for a remote node', () => {
+  for (const url of ['http://127.0.0.1:8545', 'http://localhost:8545', 'http://[::1]:8545', 'https://rpc.testnet.qms.finance']) {
+    assert.doesNotThrow(() => new Rpc(url), url);
+  }
+  for (const url of ['http://rpc.testnet.qms.finance', 'http://10.0.0.5:8545', 'ws://127.0.0.1:8545', 'file:///etc/passwd', '']) {
+    assert.throws(() => new Rpc(url), undefined, url);
+  }
 });
 
 test('prepare(pk) reproduces the fixture blob', () => {
@@ -184,4 +218,21 @@ test('sign rejects the removed --allow-key-mismatch option', () => {
   const r = qday(['sign', '--allow-key-mismatch']);
   assert.notEqual(r.code, 0);
   assert.match(r.out, /Unknown option/);
+});
+
+test('check-vault and sign validate new options before contacting the node', () => {
+  // Port 9 (discard) has no node: every case below must fail on its arguments first.
+  const base = ['--vault', '0x6276BC8DfCBF346771A86241d3A83B6c5C104D44', '--rpc', 'http://127.0.0.1:9'];
+  const cases = [
+    [['check-vault', ...base, '--ecdsa-address', '0x6276BC8DfCBF346771A86241d3A83B6c5C104D44'], /needs --public-key/],
+    [['check-vault', ...base, '--public-key', 'x', '--ecdsa-address', '0x6276bC8DfCBF346771A86241d3A83B6c5C104D44'], /EIP-55/],
+    [['check-vault', ...base, '--salt', '0x1234'], /--salt/],
+    [['check-vault', '--vault', '0x6276BC8DfCBF346771A86241d3A83B6c5C104D44', '--rpc', 'http://rpc.testnet.qms.finance'], /plain http/],
+  ];
+  for (const [args, pattern] of cases) {
+    const r = qday(args);
+    assert.notEqual(r.code, 0, args.join(' '));
+    assert.match(r.out, pattern, args.join(' '));
+    assert.doesNotMatch(r.out, /ECONNREFUSED|fetch failed/, args.join(' '));
+  }
 });

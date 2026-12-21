@@ -14,9 +14,14 @@ optimizer_runs = 10000
 via_ir = true
 # Tests sign with the CLI code (node) through vm.ffi.
 ffi = true
+# Remappings are part of every contract's metadata, and so of its code hash.
+# They are declared explicitly and auto-detection is off, so the pinned
+# addresses and code hashes do not depend on forge's heuristics.
+auto_detect_remappings = false
 remappings = [
-    "mldsa/=lib/evm-ml-dsa-verifier/src/",
+    "evm-ml-dsa-verifier/=lib/evm-ml-dsa-verifier/",
     "forge-std/=lib/evm-ml-dsa-verifier/lib/forge-std/src/",
+    "mldsa/=lib/evm-ml-dsa-verifier/src/",
 ]
 fs_permissions = [
     { access = "read", path = "./test/fixtures" },

@@ -127,7 +127,7 @@ test('blob addresses follow the factory CREATE2 rule', () => {
 // ----------------------------------------------------------- command line
 
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync as writeFile, statSync, readdirSync, cpSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync as writeFile, statSync, readdirSync, cpSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -180,6 +180,52 @@ test('owner checks fail closed when key material is missing', () => {
   const r = qday(['check-key', '--dir', partial]);
   assert.notEqual(r.code, 0);
   assert.match(r.out, /mldsa\.seed not found/);
+});
+
+/** A fresh key directory, with public.json passed through `edit` and the named files removed. */
+function keyDir({ edit, without = [] } = {}) {
+  const dir = join(mkdtempSync(join(tmpdir(), 'qday-')), 'keys');
+  assert.equal(qday(['keygen', '--out', dir]).code, 0);
+  if (edit) {
+    const file = join(dir, 'public.json');
+    writeFile(file, JSON.stringify(edit(JSON.parse(readFileSync(file, 'utf8')))));
+  }
+  for (const f of without) rmSync(join(dir, f));
+  return dir;
+}
+
+test('check-key compares every value in public.json with the key files', () => {
+  assert.equal(qday(['check-key', '--dir', keyDir()]).code, 0);
+  const other = '0x6276BC8DfCBF346771A86241d3A83B6c5C104D44';
+  const stale = {
+    ecdsaAddress: other, blobAddress: other, factory: other,
+    publicKeyHash: '0x' + '11'.repeat(32), blobCodehash: '0x' + '11'.repeat(32),
+  };
+  for (const [name, value] of Object.entries(stale)) {
+    const r = qday(['check-key', '--dir', keyDir({ edit: (p) => ({ ...p, [name]: value }) })]);
+    assert.equal(r.code, 1, name);
+    assert.match(r.out, new RegExp(`FAIL  public\\.json ${name}`), name);
+  }
+  // A missing value is a failure too.
+  assert.equal(qday(['check-key', '--dir', keyDir({ edit: ({ blobCodehash, ...p }) => p })]).code, 1);
+});
+
+test('a key directory without ecdsa.key must name a valid signer', () => {
+  const without = ['ecdsa.key'];
+  const ok = qday(['check-key', '--dir', keyDir({ without })]);
+  assert.equal(ok.code, 0);
+  assert.match(ok.out, /SKIP  control of the ECDSA address/);
+  const bad = [
+    [() => null, /not a JSON object/],
+    [() => [], /not a JSON object/],
+    [({ ecdsaAddress, ...p }) => p, /ecdsaAddress/],
+    [(p) => ({ ...p, ecdsaAddress: '0x' + '00'.repeat(20) }), /zero address/],
+  ];
+  for (const [edit, pattern] of bad) {
+    const r = qday(['check-key', '--dir', keyDir({ edit, without })]);
+    assert.notEqual(r.code, 0);
+    assert.match(r.out, pattern);
+  }
 });
 
 test('ECDSA signatures with high s, a bad v or the wrong length are refused', () => {

@@ -13,6 +13,9 @@ export const DOMAIN_TYPEHASH = keccak_256(
 export const EXECUTE_TYPEHASH = keccak_256(
   utf8('Execute(address to,uint256 value,bytes data,uint256 nonce,uint256 deadline,uint256 keyEpoch)'),
 );
+export const ACCEPT_KEYS_TYPEHASH = keccak_256(
+  utf8('AcceptKeys(address newSigner,address newBlob,bytes32 newBlobCodehash,uint256 nonce,uint256 keyEpoch)'),
+);
 const NAME_HASH = keccak_256(utf8('QDayVault'));
 const VERSION_HASH = keccak_256(utf8('1'));
 
@@ -123,4 +126,23 @@ export function executeDigest(op) {
     ),
   );
   return keccak_256(concat(Uint8Array.of(0x19, 0x01), domainSeparator(op.chainId, op.vault), structHash));
+}
+
+/**
+ * Digest the new ECDSA signer signs to prove it controls its key before a
+ * rotation to it is signed. Only the CLI uses it: the vault has no such type,
+ * so this signature can never authorise an operation.
+ */
+export function acceptKeysDigest(m) {
+  const structHash = keccak_256(
+    concat(
+      ACCEPT_KEYS_TYPEHASH,
+      word(toAddress(m.newSigner, 'newSigner')),
+      word(toAddress(m.newBlob, 'newBlob')),
+      word(toUint256(m.newBlobCodehash, 'newBlobCodehash')),
+      word(toUint256(m.nonce, 'nonce')),
+      word(toUint256(m.keyEpoch, 'keyEpoch')),
+    ),
+  );
+  return keccak_256(concat(Uint8Array.of(0x19, 0x01), domainSeparator(m.chainId, m.vault), structHash));
 }

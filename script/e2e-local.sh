@@ -150,10 +150,42 @@ $QDAY check-vault --vault "$VAULT" --rpc "$RPC" --chain-id "$CHAIN_ID" --dir "$W
 if $QDAY check-vault --vault "$VAULT" --rpc "$RPC" --chain-id "$CHAIN_ID" --dir "$WORK/owner" >/dev/null; then
   echo "old keys still pass after rotation" >&2; exit 1
 fi
+# Provenance that was asked for but cannot be established is a failure, not a skipped check.
+if $QDAY check-vault --vault "$VAULT" --rpc "$RPC" --chain-id "$CHAIN_ID" --dir "$WORK/next" --salt "$SALT" >"$WORK/rotated.log"; then
+  echo "check-vault --salt passed for a rotated vault" >&2; exit 1
+fi
+grep -q '^FAIL  factory provenance' "$WORK/rotated.log" || { cat "$WORK/rotated.log" >&2; exit 1; }
 $QDAY sign --vault "$VAULT" --rpc "$RPC" --chain-id "$CHAIN_ID" --dir "$WORK/next" --to "$RECIPIENT" \
   --value-ether 0.5 --out "$WORK/after-rotation.calldata" >/dev/null 2>&1
 cast send "$VAULT" "$(cat "$WORK/after-rotation.calldata")" --rpc-url "$RPC" --private-key "$FUNDER_KEY" >/dev/null
 [ "$(cast balance "$VAULT" --rpc-url "$RPC")" = "3000000000000000000" ] || { echo "withdrawal with the new keys failed" >&2; exit 1; }
 echo "rotated; the new keys withdraw and the old ones no longer match"
+
+step "rotate to a signer held in a wallet, which must first prove control of its address"
+$QDAY keygen --out "$WORK/wallet-next" >/dev/null
+WALLET_KEY=$(cat "$WORK/wallet-next/ecdsa.key"); rm "$WORK/wallet-next/ecdsa.key"
+W_ADDR=$(node -p "require('$WORK/wallet-next/public.json').ecdsaAddress")
+W_BLOB=$(node -p "require('$WORK/wallet-next/public.json').blobAddress")
+W_HASH=$(node -p "require('$WORK/wallet-next/public.json').blobCodehash")
+cast send "$FACTORY" "registerKey(bytes,bytes)" "$(cat "$WORK/wallet-next/mldsa.pub")" "$(cat "$WORK/wallet-next/blob.hex")" \
+  --rpc-url "$RPC" --private-key "$FUNDER_KEY" >/dev/null
+W_ROTATE=$(cast calldata "rotateKeys(address,address,bytes32)" "$W_ADDR" "$W_BLOB" "$W_HASH")
+W_ARGS=(--vault "$VAULT" --rpc "$RPC" --chain-id "$CHAIN_ID" --dir "$WORK/next" --to "$VAULT" --data "$W_ROTATE" --new-dir "$WORK/wallet-next")
+refused() { # refused PATTERN ARGS...: sign must fail for the stated reason
+  local pattern="$1"; shift
+  if $QDAY sign "$@" >"$WORK/refused.log" 2>&1; then echo "signed, expected: $pattern" >&2; exit 1; fi
+  grep -q "$pattern" "$WORK/refused.log" || { cat "$WORK/refused.log" >&2; exit 1; }
+}
+refused '^FAIL  control of the new ECDSA key' "${W_ARGS[@]}"
+refused 'does not accept a value' "${W_ARGS[@]}" --value 1
+$QDAY sign "${W_ARGS[@]}" --new-typed-data >"$WORK/accept.json" 2>/dev/null
+WRONG_SIG=$(cast wallet sign --data --from-file "$WORK/accept.json" --private-key "$FUNDER_KEY")
+refused '^FAIL  control of the new ECDSA key' "${W_ARGS[@]}" --new-ecdsa-signature "$WRONG_SIG"
+ACCEPT_SIG=$(cast wallet sign --data --from-file "$WORK/accept.json" --private-key "$WALLET_KEY")
+$QDAY sign "${W_ARGS[@]}" --new-ecdsa-signature "$ACCEPT_SIG" --out "$WORK/wallet-rotate.calldata" >/dev/null 2>&1
+cast send "$VAULT" "$(cat "$WORK/wallet-rotate.calldata")" --rpc-url "$RPC" --private-key "$FUNDER_KEY" >/dev/null
+[ "$(cast call "$VAULT" "ecdsaSigner()(address)" --rpc-url "$RPC")" = "$W_ADDR" ] || { echo "wallet signer not in place" >&2; exit 1; }
+$QDAY check-vault --vault "$VAULT" --rpc "$RPC" --chain-id "$CHAIN_ID" --dir "$WORK/wallet-next" >/dev/null
+echo "refused without proof and with another wallet's signature; rotated with the right one"
 
 step "all end-to-end checks passed"

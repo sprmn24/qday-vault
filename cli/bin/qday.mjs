@@ -8,7 +8,7 @@ import { parseArgs } from 'node:util';
 import { ml_dsa44 } from '@noble/post-quantum/ml-dsa.js';
 import * as mldsa from '../src/mldsa.mjs';
 import * as ecdsa from '../src/ecdsa.mjs';
-import { bytesToHex, executeDigest, hexToBytes, toAddress, toUint256 } from '../src/eip712.mjs';
+import { acceptKeysDigest, bytesToHex, executeDigest, hexToBytes, toAddress, toUint256 } from '../src/eip712.mjs';
 import { Rpc, blobAddress, constants, encodeExecute, predictVault, readVault, selector } from '../src/chain.mjs';
 
 const USAGE = `Usage: qday <command> [options]
@@ -25,8 +25,8 @@ Commands
 
   check-key    --dir DIR [--rpc URL]
                Owner check of a key directory: seed binding, centred-lift
-               floor, blob equals prepare(pk); with --rpc also the deployed
-               blob, byte for byte.
+               floor, blob equals prepare(pk), public.json matches the keys;
+               with --rpc also the deployed blob, byte for byte.
   check-key    --public-key FILE --blob-address ADDR --rpc URL
                Public check without the seed (seed binding is skipped).
 
@@ -37,8 +37,8 @@ Commands
                With --dir (owner) or --public-key, also check the key itself
                and that the vault uses exactly it; --ecdsa-address compares
                the ECDSA signer in public mode. With --salt, also check that
-               the pinned factory created the vault with these keys (only
-               before the first key rotation).
+               the pinned factory created the vault with these keys. This
+               fails after a key rotation: the creation keys are gone.
 
   check-deployment --rpc URL
                Check the CREATE2 deployer, verifier and factory on the chain
@@ -48,7 +48,8 @@ Commands
                [--value WEI | --value-ether AMOUNT] [--data HEX]
                [--deadline UNIX_TIME | --valid-for SECONDS] [--out FILE]
                [--typed-data | --ecdsa-signature HEX]
-               [--nonce N] [--key-epoch N] [--new-dir DIR]
+               [--nonce N] [--key-epoch N]
+               [--new-dir DIR [--new-typed-data | --new-ecdsa-signature HEX]]
                Sign an operation with both keys and print execute() calldata.
                Without ecdsa.key in DIR: run once with --typed-data and a
                fixed --deadline, sign the printed EIP-712 data in your wallet,
@@ -57,6 +58,9 @@ Commands
                exactly these values. A key rotation (rotateKeys on the vault
                itself) is only signed with --new-dir: the new key directory
                must pass every owner check and match the calldata exactly.
+               If it has no ecdsa.key, the new wallet must first prove that it
+               controls the new address: run with --new-typed-data, sign the
+               printed data in the new wallet, then pass --new-ecdsa-signature.
 
 Files in a key directory
   mldsa.seed   SECRET. Never publish or commit it.
@@ -112,7 +116,41 @@ function loadOwnerDir(dir, { requireEcdsaKey = true } = {}) {
   } catch {
     usage(`public.json missing or invalid in ${dir}`);
   }
+  if (key.public === null || typeof key.public !== 'object' || Array.isArray(key.public)) {
+    usage(`public.json in ${dir} is not a JSON object`);
+  }
+  key.ecdsaAddress = toChecksum(key.public.ecdsaAddress, 'public.json ecdsaAddress');
+  if (key.ecdsaAddress === ZERO_ADDRESS) usage(`public.json in ${dir} names the zero address as ECDSA signer`);
   return key;
+}
+
+/** The public values that belong to an ML-DSA-44 key, as keygen writes them. */
+function keySummary(ecdsaAddress, publicKey, prepared) {
+  return {
+    ecdsaAddress,
+    publicKeyHash: bytesToHex(mldsa.keccak(publicKey)),
+    blobCodehash: bytesToHex(mldsa.keccak(prepared)),
+    factory: constants.factory,
+    blobAddress: blobAddress(constants.factory, publicKey, prepared),
+  };
+}
+
+/**
+ * public.json is what the deployment commands are built from, so every value
+ * in it must be the one the key files give. Without ecdsa.key the address
+ * cannot be derived; it is only known to be a valid, non-zero address.
+ */
+function manifestChecks(key, prepared) {
+  const signer = key.ecdsaKey ? ecdsa.addressFromPrivateKey(key.ecdsaKey) : key.ecdsaAddress;
+  const same = (a, b) => typeof a === 'string' && a.toLowerCase() === b.toLowerCase();
+  const { ecdsaAddress, ...derived } = keySummary(signer, key.publicKey, prepared);
+  const checks = Object.entries(derived).map(([name, value]) => check(same(key.public[name], value), `public.json ${name} matches the key`));
+  checks.push(
+    key.ecdsaKey
+      ? check(key.ecdsaAddress === ecdsaAddress, 'public.json ecdsaAddress matches ecdsa.key')
+      : [SKIP, 'control of the ECDSA address (no ecdsa.key)', `${key.ecdsaAddress} from public.json`],
+  );
+  return checks;
 }
 
 /** POSIX shell quoting for paths printed in suggested commands. */
@@ -200,13 +238,14 @@ const ROTATE_KEYS = selector('rotateKeys(address,address,bytes32)');
  * directory passes every owner check (seed binding, floor, blob) and the
  * calldata names exactly its ECDSA address, deployed blob and blob hash.
  */
-async function guardRotation(rpc, state, op, opts) {
+async function guardRotation(rpc, chainId, state, op, opts) {
   const data = op.data.toLowerCase();
   const toVault = op.to.toLowerCase() === state.vault.toLowerCase();
   if (!toVault || !data.startsWith(ROTATE_KEYS)) {
     if (opts['new-dir']) usage('--new-dir is only for a rotateKeys operation on the vault itself');
-    return;
+    return false;
   }
+  if (op.value !== 0n) usage('rotateKeys does not accept a value; the operation would always revert');
   if (!opts['new-dir']) usage('this operation rotates the vault keys; pass --new-dir DIR with the new key directory');
   const args = hexToBytes('0x' + data.slice(10));
   if (args.length !== 96) usage('rotateKeys calldata must be exactly three 32-byte arguments');
@@ -218,10 +257,24 @@ async function guardRotation(rpc, state, op, opts) {
 
   const next = loadOwnerDir(opts['new-dir'], { requireEcdsaKey: false });
   const { checks, prepared } = keyChecks(next.publicKey, next.seed, next.blob);
-  const nextSigner = next.ecdsaKey
-    ? ecdsa.addressFromPrivateKey(next.ecdsaKey)
-    : toChecksum(next.public.ecdsaAddress, 'public.json ecdsaAddress');
+  if (!prepared) usage('mldsa.pub in --new-dir is not an ML-DSA-44 public key');
+  const nextSigner = next.ecdsaKey ? ecdsa.addressFromPrivateKey(next.ecdsaKey) : next.ecdsaAddress;
+  const accept = { newSigner, newBlob, newBlobCodehash: newHash, nonce: state.nonce, keyEpoch: state.keyEpoch };
+  const acceptDigest = acceptKeysDigest({ chainId, vault: state.vault, ...accept });
+  let proof;
+  if (next.ecdsaKey) {
+    proof = check(true, 'control of the new ECDSA key (ecdsa.key)');
+  } else if (opts['new-ecdsa-signature']) {
+    const from = ecdsa.verifiedSigner(acceptDigest, hexToBytes(opts['new-ecdsa-signature']));
+    proof = check(from === nextSigner, 'control of the new ECDSA key (signature)', from === nextSigner ? undefined : `signed by ${from}`);
+  } else {
+    proof = opts['new-typed-data']
+      ? [SKIP, 'control of the new ECDSA key (sign the printed data)']
+      : check(false, 'control of the new ECDSA key', 'no ecdsa.key; run with --new-typed-data, then --new-ecdsa-signature');
+  }
   checks.push(
+    ...manifestChecks(next, prepared).filter(([s]) => s !== SKIP),
+    proof,
     check(newSigner === nextSigner, `new ECDSA signer is ${nextSigner}`),
     check(newHash === bytesToHex(mldsa.keccak(prepared)), 'new blob hash equals keccak(prepare(pk))'),
     check(newBlob === blobAddress(constants.factory, next.publicKey, prepared), 'new blob address is the factory address for this key'),
@@ -230,6 +283,14 @@ async function guardRotation(rpc, state, op, opts) {
   // Printed to stderr: stdout carries only the signed operation.
   console.error('Rotation checks of the new key:');
   if (!report(checks, console.error)) usage('the new key failed a check; refusing to sign the rotation');
+  if (!opts['new-typed-data']) return false;
+  if (next.ecdsaKey) usage('--new-typed-data is only needed when the new key directory has no ecdsa.key');
+  console.log(JSON.stringify(acceptKeysTypedData(chainId, state.vault, accept), null, 2));
+  console.error(`\ndigest ${bytesToHex(acceptDigest)}
+Sign this EIP-712 data with the new signer ${nextSigner}, then run the same command again with
+--new-ecdsa-signature <signature> instead of --new-typed-data. It proves control of the new
+address and cannot authorise anything on the vault. It is valid for this nonce only.`);
+  return true;
 }
 
 // ---------------------------------------------------------------- commands
@@ -245,13 +306,7 @@ async function keygen(opts) {
   const { checks, prepared } = keyChecks(publicKey, seed);
   if (!report(checks)) usage('generated key failed a check; nothing was written');
 
-  const summary = {
-    ecdsaAddress: ecdsa.addressFromPrivateKey(ecdsaKey),
-    publicKeyHash: bytesToHex(mldsa.keccak(publicKey)),
-    blobCodehash: bytesToHex(mldsa.keccak(prepared)),
-    factory: constants.factory,
-    blobAddress: blobAddress(constants.factory, publicKey, prepared),
-  };
+  const summary = keySummary(ecdsa.addressFromPrivateKey(ecdsaKey), publicKey, prepared);
 
   // mkdir fails if anything exists at the path, including a directory created
   // after the check above, so an existing path is never replaced. Every file is
@@ -282,17 +337,21 @@ async function keygen(opts) {
 }
 
 async function checkKey(opts) {
-  let publicKey, seed, blob, address;
+  let publicKey, seed, blob, address, owner;
   if (opts.dir) {
     if (opts['public-key'] || opts['blob-address']) usage('use --dir, or --public-key with --blob-address, not both');
-    ({ publicKey, seed, blob } = loadOwnerDir(opts.dir, { requireEcdsaKey: false }));
-    address = JSON.parse(readFileSync(join(opts.dir, 'public.json'), 'utf8')).blobAddress;
+    owner = loadOwnerDir(opts.dir, { requireEcdsaKey: false });
+    ({ publicKey, seed, blob } = owner);
   } else {
     publicKey = readPublicHex(opts['public-key'] ?? usage('--dir or --public-key is required'), 'public key');
     address = opts['blob-address'] ?? usage('--blob-address is required with --public-key');
     if (!opts.rpc) usage('--rpc is required with --public-key');
   }
   const { checks, prepared } = keyChecks(publicKey, seed, blob);
+  if (owner && prepared) {
+    checks.push(...manifestChecks(owner, prepared));
+    address = blobAddress(constants.factory, publicKey, prepared);
+  }
   if (opts.rpc && prepared) {
     const { rpc, chainId } = chainOptions(opts);
     await rpc.requireChainId(chainId);
@@ -337,13 +396,14 @@ async function checkVault(opts) {
       : { publicKey: readPublicHex(opts['public-key'], 'public key') };
     const { checks: kc, prepared } = keyChecks(key.publicKey, key.seed, key.blob);
     checks.push(...kc);
+    // The signer itself is compared with the vault below.
+    if (opts.dir && prepared) checks.push(...manifestChecks(key, prepared).filter(([s]) => s !== SKIP));
     if (prepared) checks.push(check(bytesEqual(state.blobCode, prepared), "vault's key blob equals prepare(pk) byte for byte"));
     if (key.ecdsaKey) {
       checks.push(check(ecdsa.addressFromPrivateKey(key.ecdsaKey) === state.ecdsaSigner, 'vault uses this ECDSA key'));
-    } else if (key.public) {
+    } else if (opts.dir) {
       // Owner who signs ECDSA in a wallet: public.json names the address.
-      const expected = toChecksum(key.public.ecdsaAddress, 'public.json ecdsaAddress');
-      checks.push(check(expected === state.ecdsaSigner, `vault's ECDSA signer is ${expected} (public.json)`));
+      checks.push(check(key.ecdsaAddress === state.ecdsaSigner, `vault's ECDSA signer is ${key.ecdsaAddress} (public.json)`));
     } else if (opts['ecdsa-address']) {
       const expected = toChecksum(opts['ecdsa-address'], '--ecdsa-address');
       checks.push(check(expected === state.ecdsaSigner, `vault's ECDSA signer is ${expected}`));
@@ -357,8 +417,12 @@ async function checkVault(opts) {
   if (opts.salt === undefined) {
     checks.push([SKIP, 'factory provenance (pass --salt BYTES32)']);
   } else if (state.keyEpoch !== 0n) {
-    checks.push([SKIP, 'factory provenance (the keys were rotated, so the creation arguments are no longer readable)']);
+    // Asked for and impossible to establish: that is a failure, not a skip.
+    checks.push(check(false, 'factory provenance', 'the keys were rotated, so it cannot be established; run without --salt to check the rest'));
   } else {
+    checks.push(
+      check((await rpc.codehash(constants.factory, state.block)) === constants.factoryCodehash, `factory ${constants.factory} has the pinned code`),
+    );
     let predicted;
     try {
       predicted = await predictVault(
@@ -424,6 +488,10 @@ async function sign(opts) {
   const deadline = parseDeadline(opts);
   if (opts.nonce !== undefined) toUint256(opts.nonce, '--nonce');
   if (opts['key-epoch'] !== undefined) toUint256(opts['key-epoch'], '--key-epoch');
+  if (opts['new-typed-data'] && opts['new-ecdsa-signature']) usage('use --new-typed-data or --new-ecdsa-signature, not both');
+  if ((opts['new-typed-data'] || opts['new-ecdsa-signature']) && !opts['new-dir']) {
+    usage('--new-typed-data and --new-ecdsa-signature need --new-dir');
+  }
 
   await rpc.requireChainId(chainId);
   const state = await readVault(rpc, vault, await rpc.pinBlock());
@@ -437,7 +505,7 @@ async function sign(opts) {
   if (opts['key-epoch'] !== undefined && toUint256(opts['key-epoch'], '--key-epoch') !== state.keyEpoch) {
     usage(`node reports key epoch ${state.keyEpoch}, but --key-epoch says ${opts['key-epoch']}; refusing to sign`);
   }
-  await guardRotation(rpc, state, op, opts);
+  if (await guardRotation(rpc, chainId, state, op, opts)) return;
 
   const { secretKey, publicKey } = mldsa.keygenFromSeed(key.seed);
   if (!bytesEqual(publicKey, key.publicKey)) usage('mldsa.pub does not match mldsa.seed');
@@ -496,16 +564,38 @@ Sign this EIP-712 data with ${state.ecdsaSigner}, then run the same command agai
   cast send ${state.vault} ${opts.out ? `"$(cat ${shq(opts.out)})"` : '<calldata>'} --rpc-url <url> --account <name>`);
 }
 
+const EIP712_DOMAIN = [
+  { name: 'name', type: 'string' },
+  { name: 'version', type: 'string' },
+  { name: 'chainId', type: 'uint256' },
+  { name: 'verifyingContract', type: 'address' },
+];
+const typedDomain = (chainId, vault) => ({ name: 'QDayVault', version: '1', chainId: chainId.toString(), verifyingContract: vault });
+
+/** EIP-712 typed data the new signer of a rotation signs to prove control. */
+function acceptKeysTypedData(chainId, vault, m) {
+  return {
+    types: {
+      EIP712Domain: EIP712_DOMAIN,
+      AcceptKeys: [
+        { name: 'newSigner', type: 'address' },
+        { name: 'newBlob', type: 'address' },
+        { name: 'newBlobCodehash', type: 'bytes32' },
+        { name: 'nonce', type: 'uint256' },
+        { name: 'keyEpoch', type: 'uint256' },
+      ],
+    },
+    primaryType: 'AcceptKeys',
+    domain: typedDomain(chainId, vault),
+    message: { ...m, nonce: m.nonce.toString(), keyEpoch: m.keyEpoch.toString() },
+  };
+}
+
 /** EIP-712 typed data for wallets (eth_signTypedData_v4). */
 function typedData(chainId, vault, m) {
   return {
     types: {
-      EIP712Domain: [
-        { name: 'name', type: 'string' },
-        { name: 'version', type: 'string' },
-        { name: 'chainId', type: 'uint256' },
-        { name: 'verifyingContract', type: 'address' },
-      ],
+      EIP712Domain: EIP712_DOMAIN,
       Execute: [
         { name: 'to', type: 'address' },
         { name: 'value', type: 'uint256' },
@@ -516,7 +606,7 @@ function typedData(chainId, vault, m) {
       ],
     },
     primaryType: 'Execute',
-    domain: { name: 'QDayVault', version: '1', chainId: chainId.toString(), verifyingContract: vault },
+    domain: typedDomain(chainId, vault),
     message: {
       to: m.to,
       value: m.value.toString(),
@@ -561,6 +651,8 @@ try {
       nonce: { type: 'string' },
       'key-epoch': { type: 'string' },
       'new-dir': { type: 'string' },
+      'new-typed-data': { type: 'boolean' },
+      'new-ecdsa-signature': { type: 'string' },
     },
   });
   await commands[command](opts);

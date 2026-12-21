@@ -46,15 +46,17 @@ The ML-DSA-44 verifier is deployed through the standard CREATE2 deployer (`0x4e5
 | Command | What it does |
 |---|---|
 | `qday keygen --out DIR` | Creates an ML-DSA-44 key from a private random seed and a fresh ECDSA key, checks the key and prepares the on-chain blob. Creates `DIR` itself (private, mode 0700) and refuses if anything already exists at that path; on failure it removes what it wrote |
-| `qday check-key --dir DIR` | Owner check: the key re-derives from its seed, passes the centred-lift floor, and its blob equals `prepare(pk)`. Missing key material is a failure, not a skipped check |
+| `qday check-key --dir DIR` | Owner check: the key re-derives from its seed, passes the centred-lift floor, its blob equals `prepare(pk)`, and every value in `public.json` matches the key files. Missing key material is a failure, not a skipped check |
 | `qday check-key --public-key FILE --blob-address ADDR --rpc URL` | Public check without the seed (the seed binding is reported as skipped), including a byte-for-byte comparison with the deployed blob |
-| `qday check-vault --vault ADDR --rpc URL [--dir DIR \| --public-key FILE --ecdsa-address ADDR] [--salt BYTES32]` | Confirms the address runs the genuine vault code with the pinned verifier, a non-zero ECDSA signer and a well-formed, intact key blob. With a key, also that the vault uses exactly that ML-DSA-44 key and ECDSA address. With `--salt`, also that the pinned factory created it with these keys (before the first rotation) |
+| `qday check-vault --vault ADDR --rpc URL [--dir DIR \| --public-key FILE --ecdsa-address ADDR] [--salt BYTES32]` | Confirms the address runs the genuine vault code with the pinned verifier, a non-zero ECDSA signer and a well-formed, intact key blob. With a key, also that the vault uses exactly that ML-DSA-44 key and ECDSA address. With `--salt`, also that the factory has the pinned code and created the vault with these keys; after a rotation this can no longer be established, so asking for it fails |
 | `qday check-deployment --rpc URL` | Checks the CREATE2 deployer, the verifier and the factory on the chain against the pinned code hashes |
-| `qday sign --vault ADDR --rpc URL --dir DIR --to ADDR --value-ether N` | Signs an operation with both keys and prints the `execute` calldata. Refuses unless the keys are the vault's, and checks the ECDSA half completely before any ML-DSA-44 signature is made. A key rotation is only signed with `--new-dir`, whose key must pass every owner check and match the calldata; `--nonce` and `--key-epoch` refuse to sign unless the node reports exactly those values |
+| `qday sign --vault ADDR --rpc URL --dir DIR --to ADDR --value-ether N` | Signs an operation with both keys and prints the `execute` calldata. Refuses unless the keys are the vault's, and checks the ECDSA half completely before any ML-DSA-44 signature is made. A key rotation is only signed with `--new-dir`, whose key must pass every owner check and match the calldata, and whose ECDSA key must be shown to be under the owner's control; `--nonce` and `--key-epoch` refuse to sign unless the node reports exactly those values |
 
 Key checks follow the verifier's [SAFETY.md](https://github.com/fireblocks-labs/evm-ml-dsa-verifier/blob/main/docs/SAFETY.md), section 3.1: the public key must re-derive from its KeyGen seed (the complete criterion: no seed produces a degenerate key), and the centred-lift floor is applied as well, since it is the check a third party can run without the seed.
 
 **Signing with a wallet.** If the key directory has no `ecdsa.key`, run `qday sign ... --deadline <unix time> --typed-data`, sign the printed EIP-712 data in your wallet (`eth_signTypedData_v4`), then run the same command with `--ecdsa-signature <signature>` instead of `--typed-data`. `check-vault --dir` works in this setup too and compares the vault's signer with the address in `public.json`. The end-to-end test runs this flow with a key directory that has no `ecdsa.key`, using `cast` as an independent EIP-712 implementation in place of the wallet.
+
+**Rotating to a wallet.** A rotation to an address nobody controls would lock the vault for good. If the new key directory has no `ecdsa.key`, run `qday sign ... --new-dir DIR --new-typed-data`, sign the printed data in the **new** wallet, then run the same command with `--new-ecdsa-signature <signature>` instead. That signature covers the vault, the new keys and the current nonce, and cannot authorise an operation.
 
 **Trusting the node.** Every command checks that the node reports the expected chain (QMS Testnet, 19480, unless `--chain-id` says otherwise) and reads all state at one block. Plain `http://` is accepted only for a node on the same machine. The node is still trusted for what it reports, so use one you trust, and check a vault independently (for example on the block explorer) before funding it. A node that reports a wrong nonce can get you to sign an operation that becomes valid later, until its deadline; pass `--nonce` when signing through a node you do not fully trust.
 
@@ -80,7 +82,7 @@ qday check-deployment --rpc <url>
 
 The tests need `ffi` (they sign with the CLI code); deployment does not, so it runs with `ffi` off.
 
-`script/e2e-local.sh` runs the whole flow on a local chain: deploy and check the deployment on the chain, generate keys, register the key, create and fund a vault, check it as the owner and as the public would, refuse a node on the wrong chain, withdraw with both signatures, withdraw with the ECDSA half signed in a wallet, attempt a withdrawal with the leaked ECDSA key and another ML-DSA-44 key (it must fail with `BadMldsaSignature`), refuse a contract with the genuine code but forged storage, and rotate both keys. CI runs it on every push.
+`script/e2e-local.sh` runs the whole flow on a local chain: deploy and check the deployment on the chain, generate keys, register the key, create and fund a vault, check it as the owner and as the public would, refuse a node on the wrong chain, withdraw with both signatures, withdraw with the ECDSA half signed in a wallet, attempt a withdrawal with the leaked ECDSA key and another ML-DSA-44 key (it must fail with `BadMldsaSignature`), refuse a contract with the genuine code but forged storage, rotate both keys, and rotate to a signer held in a wallet. CI runs it on every push.
 
 The deploy script checks the CREATE2 deployer's code, and the verifier's and factory's addresses and code, also when the contracts were already deployed. Forge runs these checks in its simulation before broadcasting, so `qday check-deployment` repeats them against the chain afterwards.
 
@@ -120,7 +122,7 @@ cd qday-vault
 forge test -vv
 ```
 
-What the tests cover today (62 Solidity tests, 26 CLI tests, and the end-to-end run):
+What the tests cover today (62 Solidity tests, 28 CLI tests, and the end-to-end run):
 
 - **The Q-Day property.** With the ECDSA key known to an attacker, neither withdrawing nor rotating keys works without the vault's ML-DSA-44 key. A genuine ML-DSA-44 signature does not carry over to an operation with a changed recipient, amount, calldata, deadline, nonce, vault or chain, even when the attacker re-signs the ECDSA part.
 - **Both keys are required.** A valid ML-DSA-44 signature with the wrong ECDSA key is rejected too.
